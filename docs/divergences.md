@@ -23,9 +23,10 @@ Configuration files are read as YAML 1.2 (core schema). yamllint reads them as Y
 
 byamllint parses YAML 1.2.2 with its own scanner and parser, checked against all 402 cases of
 the [yaml-test-suite](https://github.com/yaml/yaml-test-suite) (data-2022-01-17). yamllint
-uses PyYAML, a YAML 1.1 parser with its own departures from the spec. On 1,610 real-world
-files both found the same 49 syntax errors at the same positions; they differ on inputs like
-these:
+uses PyYAML, a YAML 1.1 parser with its own departures from the spec. On 14,461 public files
+(Kubernetes examples and docs, Helm charts, Ansible, GitHub workflows, Home Assistant) yamllint
+rejects 6,440 and byamllint 6,446, almost all of them Helm templates. Both reject 6,437, at
+the same position in 6,046. They differ on inputs like these:
 
 | Input | yamllint (PyYAML) | byamllint | Why |
 |---|---|---|---|
@@ -38,11 +39,24 @@ these:
 
 Syntax error messages are byamllint's own wording, not PyYAML's.
 
+In input that both reject, the position can differ. In the corpus that happened in 391 files,
+all Helm templates, and byamllint's error came first in 390. A line such as `{{ toYaml .x }}`
+in a block mapping is a flow mapping used as a key, and it needs a `:` on the same line.
+byamllint reports the line where that `:` is missing. PyYAML reports the next line.
+
 ## Problems around a syntax error
 
 yamllint drops other problems on a syntax error's line, and the first problem after the error
 when its column is at or after the error's. byamllint reports every problem; the syntax error
 is placed among them by line and column.
+
+How far each rule gets in a file with a syntax error:
+
+| Rules | yamllint | byamllint | Why |
+|---|---|---|---|
+| Line rules | every line | every line | Lines don't depend on the syntax. |
+| Token and comment rules | up to PyYAML's scanner error, minus the last tokens before it | up to the scanner error | PyYAML reads tokens ahead, and the tokens still in that read-ahead are lost when it fails. yamllint misses problems in them, such as `braces` on the line before the error, or an empty value before a line that closes the mapping. Tokens of a key that never got its `:` come after the error position, so byamllint drops them. |
+| `indentation`, `key-duplicates`, `key-ordering` | continue past a parser error, or report `cannot infer indentation: unexpected token` where they lose track | stop at the first syntax error | Past a syntax error the document has no structure to check, so problems there would be guesses. |
 
 ## `line-length` with `allow-non-breakable-inline-mappings`
 
@@ -60,6 +74,7 @@ PyYAML fails to scan it.
 | `truthy` on `yes` in a document after one with `%YAML 1.2`, with no `...` between them | not reported | reported | YAML 1.2.2 §6.8: a directive applies to the next document only. yamllint keeps 1.2 until a `...`. |
 | `document-end` in a file without a final line break | reported on the line before the last | reported on the last line | yamllint is off by one there; with a final line break it reports the last line too. |
 | Comments after a block scalar header (`key: \| # c`) or right after its content | not checked | checked by `comments` and `comments-indentation` | yamllint does not see comments inside a block scalar token's span. |
+| `comments` on an inline comment on the last line, without a final line break (`a: b # c`) | not checked | checked | yamllint skips it; with a final line break it checks it too. |
 
 ## Structure rules
 
@@ -69,3 +84,10 @@ PyYAML fails to scan it.
 | `key-duplicates` on two quoted `"<<"` keys | not reported (treated as merge keys) | reported | Only a plain `<<` is a merge key; a quoted one is an ordinary string key. |
 | `key-ordering` with a `locale` other than C/POSIX | the operating system's collation (`strcoll`) | keys compared in lower case with the accents of Latin letters removed | Blood has no locale collation. The approximation is ryl's; it matches yamllint where collation folds case and accents, and differs where it does more (for example ignoring punctuation). |
 | `indentation` of flow lines not indented past their block parent | checked | a syntax error | See "Syntax": YAML 1.2.2 requires flow continuation lines to be indented. |
+
+## Crashes
+
+With `key-ordering` enabled, yamllint 1.38.0 crashes (`IndexError: pop from empty list` in
+`key_ordering.py`) on a `}` that closes a flow sequence, as in `["x" }]`. Helm templates hit
+this with a template inside a quoted list item. The crash stops the whole run, so the files
+after it go unchecked. byamllint reports the syntax error and goes on.

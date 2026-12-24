@@ -279,6 +279,8 @@ pub struct TokenState {
     /// The structure walk for indentation, key-duplicates and key-ordering.
     structure: StructState = StructState {}
     walk_structure: bool = false
+    /// The offset of the syntax error, where the structure walk stops.
+    structure_limit: u64 = std.u64.MAX
 }
 
 /// YAML 1.1 implicit types (as PyYAML resolves them, with yamllint's `0o` octals).
@@ -443,7 +445,8 @@ pub fn check_token(src: [u8], tokens: [Token], i: u64, rules: [TokenRule], mut s
     track_documents(src, tokens, i, rules, mut st, mut out)
     st.last_comment_col = -1
     if i == 0 { st.walk_structure = start_structure(src, tokens, rules, mut st.structure) }
-    if st.walk_structure { structure_before(t, mut st.structure) }
+    let walk = st.walk_structure && t.start.offset < st.structure_limit
+    if walk { structure_before(t, mut st.structure) }
     let has_prev = i > 0
     let prev = if has_prev { tokens[i - 1] } else { t }
     let has_next = i + 1 < tokens.len()
@@ -514,13 +517,13 @@ pub fn check_token(src: [u8], tokens: [Token], i: u64, rules: [TokenRule], mut s
             .FloatValues | .OctalValues | .Truthy | .QuotedStrings => {
                 if t.kind is .Scalar { check_scalar(src, mut out, r, t, prev, has_prev, mut st) }
             }
-            .Indentation => check_indentation(src, tokens, i, r, mut st.structure, mut out),
-            .KeyDuplicates => check_key_duplicates(src, tokens, i, r, st.structure, mut out),
-            .KeyOrdering => check_key_ordering(src, tokens, i, r, mut st.structure, mut out),
+            .Indentation => if walk { check_indentation(src, tokens, i, r, mut st.structure, mut out) },
+            .KeyDuplicates => if walk { check_key_duplicates(src, tokens, i, r, st.structure, mut out) },
+            .KeyOrdering => if walk { check_key_ordering(src, tokens, i, r, mut st.structure, mut out) },
             _ => {}
         }
     }
-    if st.walk_structure { structure_after(src, tokens, i, mut st.structure) }
+    if walk { structure_after(src, tokens, i, mut st.structure) }
     // Anchors are recorded after every rule has looked at this token.
     if t.kind is .Anchor {
         let name = text_at(src, t.start.offset + 1, t.end.offset)
@@ -615,12 +618,16 @@ pub fn check_comment(src: [u8], c: Comment, tokens: [Token], next_token: u64, ru
                         let n = tokens[next_token]
                         if n.kind is .StreamEnd || n.kind is .DocumentStart || n.kind is .DocumentEnd { 0 } else { n.start.col.to_i64() }
                     } else { 0 }
-                    // The line before: the previous comment line, or the last token's line.
-                    let prev_indent: i64 = if st.last_comment_col >= 0 { st.last_comment_col }
+                    // A comment lines up with the next content, or continues the comment before
+                    // it at the same column, or (first of a run) lines up with deeper content
+                    // on the line before.
+                    let after_comment = st.last_comment_col >= 0
+                    let prev_indent: i64 = if after_comment { st.last_comment_col }
                         else if next_token > 0 && next_token - 1 < tokens.len() && !(tokens[next_token - 1].kind is .StreamStart) {
                             line_indent(src, tokens[next_token - 1].end.offset).to_i64()
                         } else { 0 }
-                    if !(col == next_indent || (prev_indent > next_indent && col == prev_indent)) {
+                    let ok = col == next_indent || (col == prev_indent && (after_comment || prev_indent > next_indent))
+                    if !ok {
                         report(mut out, r, c.start.line + 1, c.start.col + 1, move "comment not indented like content")
                     }
                 }
@@ -754,6 +761,38 @@ priv fn plain_representable(v: str, in_flow: bool) -> bool {
     t.kind is .Scalar && t.style is .Plain && scalar_text(bytes.view_of(), t) == v
 }
 
+/// Whether a double-quoted scalar's source wraps a line with an escaped line break (`\` at
+/// the end of a line), which only the quotes allow.
+priv fn has_escaped_break(raw: str) -> bool {
+    let n = raw.len()
+    let k: u64 = 0
+    while k + 1 < n {
+        let c = raw.byte(k)
+        if c == '\\' {
+            let d = raw.byte(k + 1)
+            if d == '\n' || d == '\r' { return true }
+            k += 2
+        } else {
+            k += 1
+        }
+    }
+    false
+}
+
+/// Whether a value holds a character that a plain scalar would hide or break on: a tab, a
+/// control character, or one of the Unicode line breaks (NEL, U+2028, U+2029). Quotes with
+/// escapes keep these visible, so they are never redundant.
+priv fn has_hidden_char(v: str) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        let d = std.text.decode_char(v, i)
+        let c: u32 = d.c
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0x2028 || c == 0x2029 { return true }
+        i += d.len
+    }
+    false
+}
+
 priv fn check_quoted(src: [u8], mut out: Vec<Problem>, r: TokenRule, t: Token, tagged: bool, is_key: bool, mut st: TokenState) {
     if is_key && !r.check_keys { return }
     if tagged || t.style is .Literal || t.style is .Folded { return }
@@ -773,7 +812,7 @@ priv fn check_quoted(src: [u8], mut out: Vec<Problem>, r: TokenRule, t: Token, t
     let quote: u8 = if t.style is .Single { '\'' } else { '"' }
     if r.required is .OnlyWhenNeeded {
         let raw = text_at(src, t.start.offset, t.end.offset)
-        let needed = (quote == '"' && raw.contains("\\"))
+        let needed = (quote == '"' && has_escaped_break(raw)) || has_hidden_char(v)
             || !plain_representable(v, st.flow_depth > 0) || !plain_is_string(v, mut st)
         if !needed && !any_match(r.extra_allowed, v) && !any_match(r.extra_required, v) {
             report(mut out, r, line, col, move "string $what is redundantly quoted with ${r.quote_type} quotes")

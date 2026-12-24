@@ -91,6 +91,8 @@ pub fn lint(src: [u8], conf: Config, path: str) -> Vec<Problem> {
     let rules = active_line_rules(conf, path)
     let token_rules = active_token_rules(conf, path)
     let st = TokenState {}
+    // The structure rules stop at a syntax error: past it the document has no structure.
+    if parsed.error is .Some(e) { st.structure_limit = e.mark.offset }
     let ti: u64 = 0
     let ci: u64 = 0
     // Token and comment rules read every token the scanner produced: a parser error does not
