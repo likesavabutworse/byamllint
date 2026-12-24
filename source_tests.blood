@@ -1,0 +1,69 @@
+namespace byamllint
+
+/// `text` encoded as UTF-16 or UTF-32 code units of `width` bytes, optionally after a byte
+/// order mark. Only for characters below U+10000.
+priv fn encode_wide(text: str, width: u64, big: bool, bom: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let units: Vec<u32> = []
+    if bom { units.push(0xFEFF) }
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let c: u32 = d.c
+        units.push(c)
+        i += d.len
+    }
+    for u in units {
+        if width == 2 {
+            let v: u16 = (u & 0xFFFF).to_u16()
+            if big { out.push_u16_be(v) } else { out.push_u16_le(v) }
+        } else if big { out.push_u32_be(u) } else { out.push_u32_le(u) }
+    }
+    out
+}
+
+priv fn decoded(raw: std.bytes.Bytes) -> str fails { DecodeError } {
+    decode(raw.view_of())?.into_str_lossy()
+}
+
+test "UTF-16 and UTF-32 are found by byte order mark or zero bytes and read as UTF-8" {
+    let text = "a: é\n"
+    for width in [2u64, 4] {
+        for big in [true, false] {
+            for bom in [true, false] {
+                assert decoded(encode_wide(text, width, big, bom))? == text
+            }
+        }
+    }
+    // UTF-8, with or without a byte order mark.
+    let marked = std.bytes.Bytes.new()
+    marked.push_bytes([0xEF, 0xBB, 0xBF])
+    marked.push_str(text)
+    assert decoded(marked)? == text
+}
+
+test "UTF-16 surrogate pairs join, and broken input is refused" {
+    // U+1F600 as the pair D83D DE00, little-endian, after a byte order mark.
+    let pair = std.bytes.Bytes.new()
+    for b in [0xFFu8, 0xFE, 0x61, 0x00, 0x3D, 0xD8, 0x00, 0xDE] { pair.push_byte(b) }
+    assert decoded(pair)? == "a😀"
+    let lone = std.bytes.Bytes.new()
+    for b in [0xFFu8, 0xFE, 0x61, 0x00, 0x3D, 0xD8] { lone.push_byte(b) }
+    assert (try decoded(lone)) is .Err(_)
+    let odd = std.bytes.Bytes.new()
+    for b in [0xFFu8, 0xFE, 0x61, 0x00, 0x31] { odd.push_byte(b) }
+    assert (try decoded(odd)) is .Err(_)
+    let bad = std.bytes.Bytes.new()
+    bad.push_bytes([0x61, 0xE9, 0x0A])
+    assert (try decoded(bad)) is .Err(_)
+}
+
+test "problems in UTF-16 input are placed by character" {
+    provide { std.sys.MemFs } {
+        let raw = encode_wide("a: é   \n", 2, false, true)
+        let conf = load_config_text("rules: {trailing-spaces: enable}")?
+        let got = lint_bytes(raw.view_of(), conf, "f.yaml")?
+        assert got.len() == 1
+        assert got[0].line == 1 && got[0].column == 5
+    }
+}

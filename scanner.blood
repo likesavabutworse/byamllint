@@ -197,7 +197,7 @@ pub fn scan(src: [u8]) -> Scanned {
             let at = e.mark.offset
             let kept: Vec<Token> = []
             for t in s.tokens {
-                if t.start.offset < at || (t.start.offset == at && t.kind is .BlockEnd) { kept.push(t.clone()) }
+                if t.start.offset < at || (t.start.offset == at && t.kind is .BlockEnd) { kept.push(t) }
             }
             s.tokens = kept
             let nc = s.comments.len()

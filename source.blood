@@ -7,22 +7,74 @@ pub struct DecodeError {
     pub msg: str
 }
 
-/// The text of `raw` without a leading UTF-8 byte order mark. yamllint decodes with
-/// `utf_8_sig`, so the mark is not part of the text and does not count towards columns.
-/// UTF-16 and UTF-32 input (which yamllint also accepts) is refused for now.
-pub fn decode(raw: [u8]) -> [u8] from { raw } fails { DecodeError } {
+/// The UTF-8 text of `raw`, without a byte order mark (which does not count towards columns).
+/// The encoding is found as YAML 1.2.2 §5.2 says: by a byte order mark, or else by where the
+/// zero bytes of the first (ASCII) character fall. UTF-16 and UTF-32 are converted to UTF-8.
+pub fn decode(raw: [u8]) -> std.bytes.Bytes fails { DecodeError } {
     let n = raw.len()
-    if n >= 2 && ((raw[0] == 0xFE && raw[1] == 0xFF) || (raw[0] == 0xFF && raw[1] == 0xFE)) {
-        fail DecodeError { msg: "UTF-16 input is not supported yet" }
+    let b0 = if n > 0 { raw[0] } else { 1 }
+    let b1 = if n > 1 { raw[1] } else { 1 }
+    let b2 = if n > 2 { raw[2] } else { 1 }
+    let b3 = if n > 3 { raw[3] } else { 1 }
+    if n >= 4 && b0 == 0 && b1 == 0 && ((b2 == 0xFE && b3 == 0xFF) || b2 == 0) {
+        return wide_to_utf8(raw, 4, true)?
     }
-    if (n >= 2 && raw[0] == 0) || (n >= 4 && raw[1] == 0) {
-        fail DecodeError { msg: "UTF-16 and UTF-32 input is not supported yet" }
+    if n >= 4 && b2 == 0 && b3 == 0 && ((b0 == 0xFF && b1 == 0xFE) || (b0 != 0 && b1 == 0)) {
+        // The `FF FE 00 00` mark, or an ASCII character then three zeros.
+        return wide_to_utf8(raw, 4, false)?
     }
-    let body: [u8] = if n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { raw[3..] } else { raw }
+    if n >= 2 && ((b0 == 0xFE && b1 == 0xFF) || (b0 == 0 && b1 != 0)) {
+        return wide_to_utf8(raw, 2, true)?
+    }
+    if n >= 2 && ((b0 == 0xFF && b1 == 0xFE) || (b0 != 0 && b1 == 0)) {
+        return wide_to_utf8(raw, 2, false)?
+    }
+    let body: [u8] = if n >= 3 && b0 == 0xEF && b1 == 0xBB && b2 == 0xBF { raw[3..] } else { raw }
     if !body.is_valid_utf8() {
         fail DecodeError { msg: "input is not valid UTF-8" }
     }
-    body
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(body)
+    out
+}
+
+/// UTF-16 (`width` 2) or UTF-32 (`width` 4) text converted to UTF-8, with a leading byte order
+/// mark dropped.
+priv fn wide_to_utf8(raw: [u8], width: u64, big: bool) -> std.bytes.Bytes fails { DecodeError } {
+    let name = if width == 2 { "UTF-16" } else { "UTF-32" }
+    let n = raw.len()
+    if n % width != 0 {
+        fail DecodeError { msg: "input is not valid $name: it ends inside a character" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.grow(n)
+    let i: u64 = 0
+    while i < n {
+        let c = unit_at(raw, i, width, big)
+        i += width
+        if width == 2 && c >= 0xD800 && c <= 0xDBFF {
+            if i >= n { fail DecodeError { msg: "input is not valid UTF-16: unpaired surrogate" } }
+            let lo = unit_at(raw, i, 2, big)
+            if lo < 0xDC00 || lo > 0xDFFF { fail DecodeError { msg: "input is not valid UTF-16: unpaired surrogate" } }
+            i += 2
+            out.push_scalar(0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00))
+        } else if (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF {
+            fail DecodeError { msg: "input is not valid $name: invalid character" }
+        } else if !(c == 0xFEFF && i == width) {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// The code unit of `width` bytes at `i`.
+priv fn unit_at(raw: [u8], i: u64, width: u64, big: bool) -> u32 {
+    let v: u32 = 0
+    for k in 0..width {
+        let b: u32 = raw[if big { i + k } else { i + width - 1 - k }].to_u32()
+        v = (v << 8) | b
+    }
+    v
 }
 
 /// One line of a buffer: 1-based number and byte offsets `[start, end)`, without the `\n` that

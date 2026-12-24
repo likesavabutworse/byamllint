@@ -146,7 +146,7 @@ priv fn read_config_file(path: str) -> str needs { std.sys.Fs } fails { ConfigEr
     let text = decode(raw) catch {
         DecodeError { msg } => fail invalid("$path: $msg"),
     }
-    std.text.from_utf8_slice(text) catch {
+    text.into_str() catch {
         std.Malformed { .. } => fail invalid("$path: input is not valid UTF-8"),
     }
 }

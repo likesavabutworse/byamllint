@@ -277,15 +277,37 @@ pub fn exit_code(max: Option<Level>, strict: bool) -> u8 {
 /// Lints one buffer as `path` (empty for standard input) under `conf`.
 pub fn lint_bytes(raw: [u8], conf: Config, path: str) -> Vec<Problem> fails { DecodeError } {
     let src = decode(raw)?
-    lint(src, conf, path)
+    lint(src.view_of(), conf, path)
 }
 
 priv fn max_level(a: Option<Level>, b: Option<Level>) -> Option<Level> {
     if a is .Some(.Error) || b is .None { a } else { b }
 }
 
+/// What linting one file came to.
+pub enum FileResult {
+    Ignored,
+    Missing,
+    Undecodable(str),
+    Linted(Vec<Problem>),
+}
+
+/// Reads `file` and lints it under `conf`, unless the configuration ignores it.
+pub fn lint_file(file: str, conf: Config) -> FileResult needs { std.sys.Fs } {
+    let filepath: str = if file.starts_with("./") { file[2..].clone() } else { file.clone() }
+    // A missing file is an error even when it is ignored, as in yamllint.
+    let raw = std.sys.Fs.read(file) catch {
+        std.sys.IoError { .. } => return .Missing,
+    }
+    if conf.is_file_ignored(filepath) { return .Ignored }
+    let problems = lint_bytes(raw, conf, filepath) catch {
+        DecodeError { msg } => return .Undecodable(msg),
+    }
+    .Linted(problems)
+}
+
 /// Runs the command line `argv` and returns the exit status.
-pub fn run(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let a = parse_args(argv) catch {
         UsageError { msg } => {
             std.sys.Stdio.write_err_bytes("$USAGE\nbyamllint: error: $msg\n")?
@@ -322,27 +344,30 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } f
     let format = resolve_format(a.format)
     let w = std.io.StdoutWriter.with_capacity(65_536)
     let max: Option<Level> = .None
-    for file in find_files(a.files, conf) {
-        let filepath: str = if file.starts_with("./") { file[2..].clone() } else { file.clone() }
-        let raw = std.sys.Fs.read(file) catch {
-            std.sys.IoError { .. } => {
+    // Files are read and linted in parallel; results keep the files' order.
+    let files = find_files(a.files, conf)
+    let results = std.tasks.par_map(files, { file => lint_file(file, conf) })
+    for k in 0..files.len() {
+        let file = files[k]
+        match results[k] {
+            .Ignored => {},
+            .Missing => {
                 std.sys.Stdio.write_err_bytes("[Errno 2] No such file or directory: '$file'\n")?
                 w.finish()?
                 return 255
-            }
-        }
-        if conf.is_file_ignored(filepath) { continue }
-        let problems = lint_bytes(raw, conf, filepath) catch {
-            DecodeError { msg } => {
+            },
+            .Undecodable(msg) => {
                 std.sys.Stdio.write_err_bytes("$file: $msg\n")?
                 w.finish()?
                 return 255
-            }
+            },
+            .Linted(problems) => {
+                let text: str = ""
+                let level = show_problems(problems, file, format, a.no_warnings, mut text)
+                max = max_level(max, level)
+                w.write_str(text)?
+            },
         }
-        let text: str = ""
-        let level = show_problems(problems, file, format, a.no_warnings, mut text)
-        max = max_level(max, level)
-        w.write_str(text)?
     }
     if a.stdin {
         let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
@@ -365,7 +390,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } f
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let argv = std.os.args()
     try {
-        run(argv)?
+        provide { std.tasks.PoolTasks } { run(argv)? }
     } catch {
         std.sys.IoError { kind, .. } if kind is .BrokenPipe => 1,
         e => {
