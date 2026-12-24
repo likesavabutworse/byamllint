@@ -1,0 +1,500 @@
+/// Loading a yamllint configuration: parse, follow `extends`, merge, validate, then type it.
+/// The steps follow yamllint's `YamlLintConfig` so merging quirks match: a base rule enabled
+/// again with `enable` keeps its level and options, and `yaml-files` is not inherited.
+namespace byamllint
+
+/// A configuration yamllint would refuse; `msg` is the line it prints.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub msg: str
+}
+
+/// A rule's settings while loading: `.Bool(false)` when disabled, a `.Map` of options once
+/// enabled (after validation it holds `level`, every option, and `ignore` if set), or another
+/// value that validation will refuse.
+@derive(Eq, Show)
+pub struct RuleEntry {
+    pub id: str
+    pub conf: CVal
+}
+
+/// A configuration after loading and validation, before it is typed.
+@derive(Eq, Show)
+pub struct Loaded {
+    pub rules: Vec<RuleEntry>
+    pub ignore: Option<Vec<str>> = .None
+    pub yaml_files: Vec<str> = ["*.yaml", "*.yml", ".yamllint"]
+    pub locale: Option<str> = .None
+}
+
+/// One enabled rule, ready to run.
+pub struct RuleConf {
+    pub id: str
+    pub level: Level
+    pub opts: Vec<CEntry>
+    pub ignore: Vec<walk.Glob>
+}
+
+/// A configuration ready to lint with: the enabled rules in order, and file patterns.
+pub struct Config {
+    pub rules: Vec<RuleConf>
+    pub ignore: Vec<walk.Glob>
+    pub yaml_files: Vec<walk.Glob>
+    pub locale: Option<str>
+}
+
+/// The text of a configuration shipped with yamllint, by name.
+pub fn preset(name: str) -> Option<str> {
+    match name {
+        "default" => .Some(DEFAULT_PRESET),
+        "relaxed" => .Some(RELAXED_PRESET),
+        _ => .None,
+    }
+}
+
+priv const DEFAULT_PRESET: str = """
+    ---
+
+    yaml-files:
+      - '*.yaml'
+      - '*.yml'
+      - '.yamllint'
+
+    rules:
+      anchors: enable
+      braces: enable
+      brackets: enable
+      colons: enable
+      commas: enable
+      comments:
+        level: warning
+      comments-indentation:
+        level: warning
+      document-end: disable
+      document-start:
+        level: warning
+      empty-lines: enable
+      empty-values: disable
+      float-values: disable
+      hyphens: enable
+      indentation: enable
+      key-duplicates: enable
+      key-ordering: disable
+      line-length: enable
+      new-line-at-end-of-file: enable
+      new-lines: enable
+      octal-values: disable
+      quoted-strings: disable
+      trailing-spaces: enable
+      truthy:
+        level: warning
+    """
+
+priv const RELAXED_PRESET: str = """
+    ---
+
+    extends: default
+
+    rules:
+      braces:
+        level: warning
+        max-spaces-inside: 1
+      brackets:
+        level: warning
+        max-spaces-inside: 1
+      colons:
+        level: warning
+      commas:
+        level: warning
+      comments: disable
+      comments-indentation: disable
+      document-start: disable
+      empty-lines:
+        level: warning
+      hyphens:
+        level: warning
+      indentation:
+        level: warning
+        indent-sequences: consistent
+      line-length:
+        level: warning
+        allow-non-breakable-inline-mappings: true
+      truthy: disable
+    """
+
+/// How deep `extends` may chain before loading stops (yamllint recurses without a limit).
+priv const MAX_EXTENDS: u64 = 32
+
+priv fn invalid(msg: str) -> ConfigError { ConfigError { msg: "invalid config: $msg" } }
+
+/// Loads configuration text (yamllint's `YamlLintConfig(content=...)`).
+pub fn load_config_text(content: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let loaded = load_loaded(content, 0)?
+    finish(loaded)
+}
+
+/// Loads a configuration file (yamllint's `YamlLintConfig(file=...)`).
+pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text = read_config_file(path)?
+    load_config_text(text)?
+}
+
+priv fn read_config_file(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { msg: "[Errno 2] No such file or directory: '$path'" },
+    }
+    let text = decode(raw) catch {
+        DecodeError { msg } => fail invalid("$path: $msg"),
+    }
+    std.text.from_utf8_slice(text) catch {
+        std.Malformed { .. } => fail invalid("$path: input is not valid UTF-8"),
+    }
+}
+
+/// `extends: NAME`: a shipped preset when the name has no `/` and one exists, else a file path.
+priv fn load_extended(name: str, depth: u64) -> Loaded needs { std.sys.Fs } fails { ConfigError } {
+    if depth >= MAX_EXTENDS { fail invalid("extends chains more than $MAX_EXTENDS configurations") }
+    if !name.contains("/") {
+        if preset(name) is .Some(text) { return load_loaded(text, depth + 1)? }
+    }
+    let text = read_config_file(name)?
+    load_loaded(text, depth + 1)?
+}
+
+/// Parses and validates one configuration text, loading what it extends first.
+priv fn load_loaded(content: str, depth: u64) -> Loaded needs { std.sys.Fs } fails { ConfigError } {
+    let root = load_yaml(content) catch {
+        LoadError { msg } => fail invalid(msg),
+    }
+    let .Map(conf) = root else { fail invalid("not a mapping") }
+
+    let rules: Vec<RuleEntry> = []
+    if find_entry(conf, "rules") is .Some(r) {
+        let .Map(entries) = r else { fail invalid("rules should be a mapping") }
+        for e in entries {
+            let value: CVal = match e.value {
+                .Str(t) if t == "enable" => .Map([]),
+                .Str(t) if t == "disable" => .Bool(false),
+                v => v.clone(),
+            }
+            rules.push(RuleEntry { id: e.key.clone(), conf: value })
+        }
+    }
+    let out = Loaded { rules }
+
+    if find_entry(conf, "extends") is .Some(ext) {
+        let .Str(name) = ext else { fail invalid("extends should be a configuration name or path") }
+        let base = load_extended(name, depth)?
+        out = extend(move out, move base)
+    }
+
+    let has_ignore = find_entry(conf, "ignore") is .Some(_)
+    if has_ignore && find_entry(conf, "ignore-from-file") is .Some(_) {
+        fail invalid("ignore and ignore-from-file keys cannot be used together")
+    }
+    if find_entry(conf, "ignore-from-file") is .Some(v) {
+        let files = string_list(v) ?? fail invalid("ignore-from-file should contain filename(s), either as a list or string")
+        out.ignore = .Some(lines_in_files(files)?)
+    } else if find_entry(conf, "ignore") is .Some(v) {
+        out.ignore = .Some(pattern_lines(v) ?? fail invalid("ignore should contain file patterns"))
+    }
+
+    if find_entry(conf, "yaml-files") is .Some(v) {
+        let .List(items) = v else { fail invalid("yaml-files should be a list of file patterns") }
+        let patterns: Vec<str> = []
+        for item in items {
+            let .Str(t) = item else { fail invalid("yaml-files should be a list of file patterns") }
+            patterns.push(t.clone())
+        }
+        out.yaml_files = patterns
+    }
+
+    if find_entry(conf, "locale") is .Some(v) {
+        let .Str(t) = v else { fail invalid("locale should be a string") }
+        out.locale = .Some(t.clone())
+    }
+
+    validate(mut out)?
+    out
+}
+
+/// A string, or a list of strings, as a list (`ignore-from-file`'s accepted shapes).
+priv fn string_list(v: CVal) -> Option<Vec<str>> {
+    match v {
+        .Str(t) => .Some([t.clone()]),
+        .List(items) => {
+            let out: Vec<str> = []
+            for item in items {
+                let .Str(t) = item else { return .None }
+                out.push(t.clone())
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+/// `ignore`'s accepted shapes: one string of lines, or a list of strings.
+priv fn pattern_lines(v: CVal) -> Option<Vec<str>> {
+    match v {
+        .Str(t) => .Some(split_py_lines(t)),
+        .List(_) => string_list(v),
+        _ => .None,
+    }
+}
+
+/// Python's `str.splitlines()` for the line breaks a config can hold.
+pub fn split_py_lines(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = t
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\n' || c == '\r' {
+            out.push(t[start..i].clone())
+            if c == '\r' && i + 1 < b.len() && b[i + 1] == '\n' { i += 1 }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < b.len() { out.push(t[start..].clone()) }
+    out
+}
+
+/// Every line of every file in `paths` (yamllint's `decoder.lines_in_files`).
+priv fn lines_in_files(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { ConfigError } {
+    let out: Vec<str> = []
+    for p in paths {
+        let text = read_config_file(p)?
+        let lines = split_py_lines(text)
+        out.append_move(move lines)
+    }
+    out
+}
+
+/// `child` laid over `base` (yamllint's `YamlLintConfig.extend`): an enabled base rule takes
+/// the child's options on top of its own; anything else is replaced. Rules keep the base's order
+/// with new ones after, and the base's `ignore` carries over until the child sets its own.
+priv fn extend(move child: Loaded, move base: Loaded) -> Loaded {
+    let rules = base.rules
+    for c in move child.rules {
+        let at: Option<u64> = .None
+        for i in 0..rules.len() {
+            if rules[i].id == c.id { at = .Some(i) }
+        }
+        match at {
+            .Some(i) => {
+                let child_is_map = c.conf is .Map(_)
+                let base_enabled = !(rules[i].conf is .Bool(false))
+                if child_is_map && base_enabled {
+                    if c.conf is .Map(updates) {
+                        if rules[i].conf is .Map(_) {
+                            let merged: Vec<CEntry> = match rules[i].conf { .Map(m) => m.clone(), _ => [] }
+                            for u in updates { set_entry(mut merged, u.key, u.value.clone()) }
+                            rules[i].conf = .Map(merged)
+                        }
+                    }
+                } else {
+                    rules[i].conf = c.conf
+                }
+            }
+            .None => rules.push(c),
+        }
+    }
+    Loaded { rules, ignore: base.ignore, yaml_files: child.yaml_files, locale: child.locale }
+}
+
+/// Checks every rule's settings and fills in defaults (yamllint's `validate`).
+priv fn validate(mut loaded: Loaded) needs { std.sys.Fs } fails { ConfigError } {
+    let specs = rule_specs()
+    for entry in mut loaded.rules {
+        let spec_at: Option<u64> = .None
+        for i in 0..specs.len() {
+            if specs[i].id == entry.id { spec_at = .Some(i) }
+        }
+        let .Some(si) = spec_at else { fail invalid("no such rule: \"${entry.id}\"") }
+        let fresh = validate_rule(specs[si], entry.conf)?
+        entry.conf = fresh
+    }
+}
+
+/// One rule's settings checked against its spec, with `level` and defaults filled in.
+priv fn validate_rule(spec: RuleSpec, conf: CVal) -> CVal needs { std.sys.Fs } fails { ConfigError } {
+    if conf is .Bool(false) { return .Bool(false) }
+    let .Map(given) = conf else {
+        fail invalid("rule \"${spec.id}\": should be either \"enable\", \"disable\" or a mapping")
+    }
+    let opts: Vec<CEntry> = given.clone()
+
+    if find_entry(opts, "ignore-from-file") is .Some(v) {
+        let files = string_list(v) ?? fail invalid("ignore-from-file should contain valid filename(s), either as a list or string")
+        let lines = lines_in_files(files)?
+        set_entry(mut opts, "ignore", .List([.Str(l.clone()) for l in lines]))
+    } else if find_entry(opts, "ignore") is .Some(v) {
+        let lines = pattern_lines(v) ?? fail invalid("ignore should contain file patterns")
+        set_entry(mut opts, "ignore", .List([.Str(l.clone()) for l in lines]))
+    }
+
+    match find_entry(opts, "level") {
+        .None => set_entry(mut opts, "level", .Str("error")),
+        .Some(.Str(l)) if l == "error" || l == "warning" => {}
+        .Some(_) => fail invalid("level should be \"error\" or \"warning\""),
+    }
+
+    for e in opts {
+        if e.key == "ignore" || e.key == "ignore-from-file" || e.key == "level" { continue }
+        let found: Option<u64> = .None
+        for i in 0..spec.opts.len() {
+            if spec.opts[i].name == e.key { found = .Some(i) }
+        }
+        let .Some(oi) = found else { fail invalid("unknown option \"${e.key}\" for rule \"${spec.id}\"") }
+        let o = spec.opts[oi]
+        let prefix = "option \"${e.key}\" of \"${spec.id}\""
+        match o.kind {
+            .Int => if !(e.value is .Int(_) | .Bool(_)) { fail invalid("$prefix should be int") },
+            .Bool => if !(e.value is .Bool(_)) { fail invalid("$prefix should be bool") },
+            .OneOf(accepted) => if !accepts(accepted, e.value) { fail invalid("$prefix should be in ${o.shown}") },
+            .ListOf(accepted) => {
+                let ok = match e.value {
+                    .List(items) => {
+                        let all = true
+                        for item in items {
+                            if !accepts(accepted, item) { all = false }
+                        }
+                        all
+                    }
+                    _ => false,
+                }
+                if !ok { fail invalid("$prefix should only contain values in ${o.shown}") }
+            }
+        }
+    }
+    for o in spec.opts {
+        if find_entry(opts, o.name) is .None { set_entry(mut opts, o.name, o.default.clone()) }
+    }
+
+    let extra = validate_extra(spec.id, opts)
+    if !extra.is_empty() { fail invalid("${spec.id}: $extra") }
+    .Map(opts)
+}
+
+/// gitignore-style patterns from lines, as pathspec's `GitIgnoreSpec.from_lines` reads them:
+/// blank lines and `#` comments are skipped and trailing spaces dropped.
+pub fn patterns_from_lines(lines: [str]) -> Vec<walk.Glob> {
+    let out: Vec<walk.Glob> = []
+    for line in lines {
+        let t = trim_trailing_spaces(line)
+        if t.is_empty() || t.starts_with("#") { continue }
+        out.push(walk.Glob.parse(t))
+    }
+    out
+}
+
+priv fn trim_trailing_spaces(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0 && (b[end - 1] == ' ' || b[end - 1] == '\t') {
+        if end >= 2 && b[end - 2] == '\\' { break }
+        end -= 1
+    }
+    s[..end].clone()
+}
+
+/// Whether gitignore-style `globs` match `path` (pathspec's `match_file`): the path is made
+/// relative (one leading `/` or `./` dropped), a rule matching a parent directory covers
+/// everything under it, and the last matching rule wins.
+pub fn spec_matches(globs: [walk.Glob], path: str) -> bool {
+    if globs.len() == 0 { return false }
+    let rel: str = if path.starts_with("/") { path[1..].clone() }
+        else if path.starts_with("./") { path[2..].clone() }
+        else { path.clone() }
+    let b: [u8] = rel
+    for i in 0..b.len() {
+        if b[i] == '/' && i > 0 {
+            if last_match(globs, rel[..i], .Dir) is .Some(true) { return true }
+        }
+    }
+    last_match(globs, rel, .File) is .Some(true)
+}
+
+/// The verdict of the last glob in `globs` matching `rel`: `true` to exclude, `false` when a
+/// negated rule re-includes it, or `.None` when nothing matches.
+priv fn last_match(globs: [walk.Glob], rel: str, kind: walk.EntryKind) -> Option<bool> {
+    let i = globs.len()
+    while i > 0 {
+        i -= 1
+        if globs[i].matches(rel, kind) { return .Some(!globs[i].negated) }
+    }
+    .None
+}
+
+/// The loaded configuration typed for linting: disabled rules dropped, patterns compiled.
+priv fn finish(move loaded: Loaded) -> Config {
+    let rules: Vec<RuleConf> = []
+    for entry in move loaded.rules {
+        let .Map(opts) = entry.conf else { continue }
+        let level: Level = if find_entry(opts, "level") is .Some(.Str(l)) && l == "warning" { .Warning } else { .Error }
+        let ignore: Vec<walk.Glob> = match find_entry(opts, "ignore") {
+            .Some(.List(items)) => {
+                let lines: Vec<str> = []
+                for item in items {
+                    if item is .Str(t) { lines.push(t.clone()) }
+                }
+                patterns_from_lines(lines)
+            }
+            _ => [],
+        }
+        rules.push(RuleConf { id: entry.id, level, opts, ignore })
+    }
+    let ignore: Vec<walk.Glob> = match loaded.ignore {
+        .Some(lines) => patterns_from_lines(lines),
+        .None => [],
+    }
+    Config { rules, ignore, yaml_files: patterns_from_lines(loaded.yaml_files), locale: loaded.locale }
+}
+
+/// Whether `path` is excluded by the configuration's `ignore` patterns.
+pub fn Config.is_file_ignored(c: Config, path: str) -> bool {
+    spec_matches(c.ignore, path)
+}
+
+/// Whether `path`'s file name matches `yaml-files`, so a directory walk lints it.
+pub fn Config.is_yaml_file(c: Config, path: str) -> bool {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' { i -= 1 }
+    spec_matches(c.yaml_files, path[i..])
+}
+
+/// Whether `rule` runs on `path` (its own `ignore` patterns don't exclude it). `path` is empty
+/// for standard input.
+pub fn RuleConf.applies_to(rule: RuleConf, path: str) -> bool {
+    !spec_matches(rule.ignore, path)
+}
+
+/// An integer option of an enabled rule (booleans count as 0 and 1, as in Python).
+pub fn RuleConf.int(rule: RuleConf, name: str) -> i64 {
+    match find_entry(rule.opts, name) {
+        .Some(.Int(n)) => n,
+        .Some(.Bool(b)) => if b { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// A boolean option of an enabled rule.
+pub fn RuleConf.flag(rule: RuleConf, name: str) -> bool {
+    match find_entry(rule.opts, name) {
+        .Some(.Bool(b)) => b,
+        .Some(.Int(n)) => n != 0,
+        _ => false,
+    }
+}
+
+/// A string option of an enabled rule, or `""` when it holds another type.
+pub fn RuleConf.text(rule: RuleConf, name: str) -> str {
+    match find_entry(rule.opts, name) {
+        .Some(.Str(t)) => t.clone(),
+        _ => "",
+    }
+}

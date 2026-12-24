@@ -1,0 +1,211 @@
+/// Configuration values: a YAML document read the way PyYAML's `safe_load` reads it (YAML 1.1
+/// scalars, so `yes`/`on` are booleans and `010` is octal), kept as a small tree.
+namespace byamllint
+
+/// A loaded YAML value. Mappings keep their keys in document order, as Python dicts do.
+@derive(Eq, Show)
+pub enum CVal {
+    Null
+    Bool(bool)
+    Int(i64)
+    /// A float, kept as its source text: configs never need its value.
+    Float(str)
+    Str(str)
+    List(Vec<CVal>)
+    Map(Vec<CEntry>)
+}
+
+/// One mapping entry.
+@derive(Eq, Show)
+pub struct CEntry {
+    pub key: str
+    pub value: CVal
+}
+
+/// The entry for `key` in `entries`, if any.
+pub fn find_entry(entries: [CEntry], key: str) -> Option<view CVal> from { entries } {
+    for e in entries {
+        if e.key == key { return .Some(e.value) }
+    }
+    .None
+}
+
+/// Sets `key` to `value`, replacing an existing entry in place or appending a new one (Python's
+/// `dict[key] = value`).
+pub fn set_entry(mut entries: Vec<CEntry>, key: str, move value: CVal) {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i].value = value
+            return
+        }
+    }
+    entries.push(CEntry { key: key.clone(), value })
+}
+
+/// Removes `key` from `entries` if present.
+pub fn remove_entry(mut entries: Vec<CEntry>, key: str) {
+    entries.retain { e => e.key != key }
+}
+
+/// The YAML could not be parsed.
+@derive(Eq, Show)
+pub struct LoadError {
+    pub msg: str
+}
+
+/// Loads the first document of `text` (PyYAML `safe_load`). An empty stream is `Null`.
+pub fn load_yaml(text: str) -> CVal fails { LoadError } {
+    let doc = yaml.parse(text) catch {
+        yaml.Error { msg, line, col, .. } => fail LoadError { msg: "$msg (line $line, column $col)" },
+    }
+    let .Some(root) = doc.root_id() else { return .Null }
+    to_cval(doc, root, 0)?
+}
+
+/// Deepest nesting `to_cval` follows, so a hostile config cannot exhaust the stack.
+priv const MAX_DEPTH: u64 = 64
+
+priv fn to_cval(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> CVal fails { LoadError } {
+    if depth > MAX_DEPTH { fail LoadError { msg: "config nests too deeply" } }
+    match doc.kind(id) {
+        .Alias => {
+            let .Some(target) = doc.resolve(id) else { fail LoadError { msg: "found undefined alias" } }
+            to_cval(doc, target, depth + 1)?
+        }
+        .Seq => {
+            let items: Vec<CVal> = []
+            let cur = doc.first_child(id)
+            while cur is .Some(c) {
+                items.push(to_cval(doc, c, depth + 1)?)
+                cur = doc.next_child(id, c)
+            }
+            .List(items)
+        }
+        .Map => {
+            let entries: Vec<CEntry> = []
+            let cur = doc.first_child(id)
+            while cur is .Some(k) {
+                let .Some(v) = doc.next_child(id, k) else { break }
+                let key = key_text(doc, k)
+                let value = to_cval(doc, v, depth + 1)?
+                set_entry(mut entries, key, value)
+                cur = doc.next_child(id, v)
+            }
+            .Map(entries)
+        }
+        .Scalar => scalar_value(doc, id),
+        .Doc => .Null,
+    }
+}
+
+/// A mapping key as text. Python keeps non-string keys typed; a config only ever looks keys up
+/// by name, so their text is enough.
+priv fn key_text(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let target = if doc.kind(id) is .Alias { doc.resolve(id) ?? id } else { id }
+    doc.as_str(target) ?? ""
+}
+
+/// A scalar resolved with YAML 1.1's implicit types: only plain scalars can be anything but text.
+priv fn scalar_value(doc: yaml.Doc, id: yaml.NodeId) -> CVal {
+    let text = doc.as_str(id) ?? ""
+    if !(doc.scalar_style(id) is .Plain) { return .Str(text) }
+    if doc.tag(id) is .Some(_) { return .Str(text) }
+    resolve_plain(text)
+}
+
+/// The type PyYAML's resolver gives the plain scalar `text`.
+pub fn resolve_plain(text: str) -> CVal {
+    match text {
+        "" | "~" | "null" | "Null" | "NULL" => return .Null,
+        "yes" | "Yes" | "YES" | "true" | "True" | "TRUE" | "on" | "On" | "ON" => return .Bool(true),
+        "no" | "No" | "NO" | "false" | "False" | "FALSE" | "off" | "Off" | "OFF" => return .Bool(false),
+        _ => {}
+    }
+    if parse_yaml11_int(text) is .Some(n) { return .Int(n) }
+    if looks_like_float(text) { return .Float(text.clone()) }
+    .Str(text.clone())
+}
+
+/// A YAML 1.1 integer (`[-+]` then binary `0b`, hex `0x`, octal `0…`, or decimal; `_` separators
+/// allowed), or `.None`. Sexagesimal integers are left as text.
+pub fn parse_yaml11_int(text: str) -> Option<i64> {
+    let b: [u8] = text
+    let n = b.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if b[0] == '-' || b[0] == '+' {
+        neg = b[0] == '-'
+        i = 1
+    }
+    if i >= n { return .None }
+    let base: u64 = 10
+    if b[i] == '0' && i + 1 < n {
+        if b[i + 1] == 'b' { base = 2; i += 2 }
+        else if b[i + 1] == 'x' { base = 16; i += 2 }
+        else { base = 8; i += 1 }
+        if i >= n { return .None }
+    } else if b[i] == '0' {
+        return .Some(0)
+    } else if b[i] == '_' {
+        return .None
+    }
+    let value: u64 = 0
+    let digits: u64 = 0
+    while i < n {
+        let c = b[i]
+        i += 1
+        if c == '_' { continue }
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if base == 16 && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+            else if base == 16 && c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+            else { return .None }
+        if d >= base { return .None }
+        let .Some(mul) = (try value.checked_mul(base)).ok() else { return .None }
+        let .Some(sum) = (try mul.checked_add(d)).ok() else { return .None }
+        value = sum
+        digits += 1
+    }
+    if digits == 0 && base != 8 { return .None }
+    if value > std.i64.MAX.to_u64() { return .None }
+    let v = value.to_i64()
+    .Some(if neg { -v } else { v })
+}
+
+/// Whether `text` matches YAML 1.1's float pattern closely enough to not be a string
+/// (`1.5`, `-.5`, `1e3` with a dot, `.inf`, `.nan`).
+priv fn looks_like_float(text: str) -> bool {
+    match text {
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" | "-.inf" | "-.Inf" | "-.INF" => return true,
+        ".nan" | ".NaN" | ".NAN" => return true,
+        _ => {}
+    }
+    let b: [u8] = text
+    let i: u64 = 0
+    if b.len() > 0 && (b[0] == '-' || b[0] == '+') { i = 1 }
+    let dot = false
+    let digit = false
+    while i < b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' { digit = true }
+        else if c == '_' {}
+        else if c == '.' && !dot { dot = true }
+        else if (c == 'e' || c == 'E') && digit && dot { return true }
+        else { return false }
+        i += 1
+    }
+    dot && (digit || b.len() > 1)
+}
+
+/// The Python type name of a value, as yamllint's messages print it.
+pub fn CVal.type_name(v: CVal) -> str {
+    match v {
+        .Null => "NoneType",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Float(_) => "float",
+        .Str(_) => "str",
+        .List(_) => "list",
+        .Map(_) => "dict",
+    }
+}

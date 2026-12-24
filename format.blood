@@ -1,0 +1,119 @@
+/// Printing problems in yamllint's output formats.
+namespace byamllint
+
+/// An output format (`-f`). `Auto` resolves to `Github` inside GitHub Actions, `Colored` on a
+/// terminal, and `Standard` otherwise.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Parsable
+    Standard
+    Colored
+    Github
+    Auto
+}
+
+/// The format named by `-f NAME`, if it is one.
+pub fn Format.parse(name: str) -> Option<Format> {
+    match name {
+        "parsable" => .Some(.Parsable),
+        "standard" => .Some(.Standard),
+        "colored" => .Some(.Colored),
+        "github" => .Some(.Github),
+        "auto" => .Some(.Auto),
+        _ => .None,
+    }
+}
+
+/// Appends spaces to `s` until it is `width` characters long.
+priv fn pad_to(mut s: str, width: u64) {
+    let n = char_count(s, 0, s.len())
+    let i = n
+    while i < width {
+        s.push(" ")
+        i += 1
+    }
+}
+
+/// `file:line:col: [level] message`.
+pub fn format_parsable(p: Problem, file: str) -> str {
+    "$file:${p.line}:${p.column}: [${p.level.name()}] ${p.message()}"
+}
+
+/// The `standard` format: position, level and description in columns.
+pub fn format_standard(p: Problem) -> str {
+    let line = "  ${p.line}:${p.column}"
+    pad_to(mut line, 12)
+    line.push(p.level.name())
+    pad_to(mut line, 21)
+    line.push(p.desc)
+    if !p.rule.is_empty() { line.push("  (${p.rule})") }
+    line
+}
+
+/// The `colored` format: `standard` with ANSI colors. Escapes count towards the padding, as in
+/// yamllint.
+pub fn format_colored(p: Problem) -> str {
+    let line = "  \u{1b}[2m${p.line}:${p.column}\u{1b}[0m"
+    pad_to(mut line, 20)
+    if p.level is .Warning {
+        line.push("\u{1b}[33m${p.level.name()}\u{1b}[0m")
+    } else {
+        line.push("\u{1b}[31m${p.level.name()}\u{1b}[0m")
+    }
+    pad_to(mut line, 38)
+    line.push(p.desc)
+    if !p.rule.is_empty() { line.push("  \u{1b}[2m(${p.rule})\u{1b}[0m") }
+    line
+}
+
+/// A GitHub Actions workflow command.
+pub fn format_github(p: Problem, file: str) -> str {
+    let line = "::${p.level.name()} file=$file,line=${p.line},col=${p.column}::${p.line}:${p.column} "
+    if !p.rule.is_empty() { line.push("[${p.rule}] ") }
+    line.push(p.desc)
+    line
+}
+
+/// Writes the problems of one file to `out` in `format` (already resolved from `Auto`) and
+/// returns the highest level among them, counting warnings hidden by `no_warnings` too.
+pub fn show_problems(problems: [Problem], file: str, format: Format, no_warnings: bool, mut out: str) -> Option<Level> {
+    let max: Option<Level> = .None
+    let first = true
+    for p in problems {
+        if p.level is .Error || max is .None { max = .Some(p.level) }
+        if no_warnings && !(p.level is .Error) { continue }
+        match format {
+            .Parsable => {
+                out.push(format_parsable(p, file))
+                out.push("\n")
+            }
+            .Github => {
+                if first {
+                    out.push("::group::$file\n")
+                    first = false
+                }
+                out.push(format_github(p, file))
+                out.push("\n")
+            }
+            .Colored => {
+                if first {
+                    out.push("\u{1b}[4m$file\u{1b}[0m\n")
+                    first = false
+                }
+                out.push(format_colored(p))
+                out.push("\n")
+            }
+            _ => {
+                if first {
+                    out.push("$file\n")
+                    first = false
+                }
+                out.push(format_standard(p))
+                out.push("\n")
+            }
+        }
+    }
+    if !first && format is .Github { out.push("::endgroup::\n") }
+    if !first && !(format is .Parsable) { out.push("\n") }
+    max
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "byamllint"
+    version: "0.1.0"
+    entry: "byamllint.main"
+    deps: [Dep { name: "yaml", source: .Blood }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+}

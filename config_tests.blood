@@ -1,0 +1,158 @@
+namespace byamllint
+
+/// The error `text` loads with, or `""` when it loads.
+priv fn config_error(text: str) -> str {
+    provide { std.sys.MemFs } {
+        try {
+            let _ = load_config_text(text)?
+            ""
+        } catch {
+            ConfigError { msg } => msg,
+        }
+    }
+}
+
+priv fn rule_ids(c: Config) -> Vec<str> {
+    [r.id.clone() for r in c.rules]
+}
+
+priv fn rule_named(c: Config, id: str) -> Option<view RuleConf> from { c } {
+    for r in c.rules {
+        if r.id == id { return .Some(r) }
+    }
+    .None
+}
+
+test "the default preset enables the expected rules and levels" {
+    provide { std.sys.MemFs } {
+        let c = load_config_text("extends: default")?
+        assert c.rules.len() == 17
+        assert !rule_ids(c).contains("document-end")
+        let .Some(ds) = rule_named(c, "document-start") else { fail NotFound {} }
+        assert ds.level == .Warning
+        let .Some(ll) = rule_named(c, "line-length") else { fail NotFound {} }
+        assert ll.level == .Error
+        assert ll.int("max") == 80
+        assert ll.flag("allow-non-breakable-words")
+    }
+}
+
+test "relaxed overrides levels and options but keeps the rest" {
+    provide { std.sys.MemFs } {
+        let c = load_config_text("extends: relaxed")?
+        assert !rule_ids(c).contains("truthy")
+        let .Some(ll) = rule_named(c, "line-length") else { fail NotFound {} }
+        assert ll.level == .Warning
+        assert ll.flag("allow-non-breakable-inline-mappings")
+        assert ll.int("max") == 80
+        let .Some(tr) = rule_named(c, "trailing-spaces") else { fail NotFound {} }
+        assert tr.level == .Error
+    }
+}
+
+test "enable keeps a base rule's level; a mapping without level does too" {
+    provide { std.sys.MemFs } {
+        let c = load_config_text("extends: default\nrules:\n  truthy: enable\n  comments: {min-spaces-from-content: 1}")?
+        let .Some(t) = rule_named(c, "truthy") else { fail NotFound {} }
+        assert t.level == .Warning
+        let .Some(cm) = rule_named(c, "comments") else { fail NotFound {} }
+        assert cm.level == .Warning
+        assert cm.int("min-spaces-from-content") == 1
+    }
+}
+
+test "a rule enabled over a disabled base starts from defaults at error level" {
+    provide { std.sys.MemFs } {
+        let c = load_config_text("extends: default\nrules:\n  document-end: enable\n  key-ordering: {level: warning}")?
+        let .Some(de) = rule_named(c, "document-end") else { fail NotFound {} }
+        assert de.level == .Error
+        assert de.flag("present")
+        let .Some(ko) = rule_named(c, "key-ordering") else { fail NotFound {} }
+        assert ko.level == .Warning
+        // New rules come after the base's, in the base's order otherwise.
+        let ids = rule_ids(c)
+        assert ids[0] == "anchors"
+    }
+}
+
+test "yaml booleans in configs are YAML 1.1" {
+    provide { std.sys.MemFs } {
+        let c = load_config_text("rules:\n  line-length:\n    allow-non-breakable-words: no\n  truthy: disable")?
+        let .Some(ll) = rule_named(c, "line-length") else { fail NotFound {} }
+        assert !ll.flag("allow-non-breakable-words")
+        let off = load_config_text("rules: {trailing-spaces: off}")?
+        assert off.rules.len() == 0
+    }
+}
+
+test "invalid configurations say what is wrong" {
+    assert config_error("") == "invalid config: not a mapping"
+    assert config_error("rules: 3") == "invalid config: rules should be a mapping"
+    assert config_error("rules: {nope: enable}") == "invalid config: no such rule: \"nope\""
+    assert config_error("rules: {line-length: {max: big}}") == "invalid config: option \"max\" of \"line-length\" should be int"
+    assert config_error("rules: {line-length: {colour: 1}}") == "invalid config: unknown option \"colour\" for rule \"line-length\""
+    assert config_error("rules: {line-length: {level: info}}") == "invalid config: level should be \"error\" or \"warning\""
+    assert config_error("rules: {line-length: maybe}") == "invalid config: rule \"line-length\": should be either \"enable\", \"disable\" or a mapping"
+    assert config_error("rules: {new-lines: {type: mac}}") == "invalid config: option \"type\" of \"new-lines\" should be in ('unix', 'dos', 'platform')"
+    assert config_error("rules: {indentation: {spaces: four}}") == "invalid config: option \"spaces\" of \"indentation\" should be in (<class 'int'>, 'consistent')"
+    assert config_error("rules: {truthy: {allowed-values: [maybe]}}").starts_with("invalid config: option \"allowed-values\" of \"truthy\" should only contain values in ['YES', ")
+    assert config_error("rules: {quoted-strings: {required: true, extra-allowed: [x]}}") == "invalid config: quoted-strings: cannot use both \"required: true\" and \"extra-allowed\""
+    assert config_error("ignore: [a]\nignore-from-file: b") == "invalid config: ignore and ignore-from-file keys cannot be used together"
+}
+
+test "a bool passes as an int, as in Python" {
+    assert config_error("rules: {line-length: {max: true}}") == ""
+    assert config_error("rules: {indentation: {spaces: true}}") == "invalid config: option \"spaces\" of \"indentation\" should be in (<class 'int'>, 'consistent')"
+}
+
+test "extends reads a configuration file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("base.yaml", "rules: {line-length: {max: 100}}")?
+        let c = load_config_text("extends: base.yaml\nrules: {trailing-spaces: enable}")?
+        assert rule_ids(c) == ["line-length", "trailing-spaces"]
+        let .Some(ll) = rule_named(c, "line-length") else { fail NotFound {} }
+        assert ll.int("max") == 100
+    }
+}
+
+test "ignore patterns follow gitignore rules" {
+    provide { std.sys.MemFs } {
+        let c = load_config_text("ignore: |\n  vendor/\n  *.gen.yaml\n  /top.yaml\n  !keep.gen.yaml\nrules: {}")?
+        assert c.is_file_ignored("vendor/a.yaml")
+        assert c.is_file_ignored("./vendor/sub/a.yaml")
+        assert c.is_file_ignored("deep/x.gen.yaml")
+        assert !c.is_file_ignored("deep/keep.gen.yaml")
+        assert c.is_file_ignored("top.yaml")
+        assert !c.is_file_ignored("sub/top.yaml")
+        assert !c.is_file_ignored("a.yaml")
+    }
+}
+
+test "yaml-files matches file names and is not inherited" {
+    provide { std.sys.MemFs } {
+        let c = load_config_text("extends: default")?
+        assert c.is_yaml_file("dir/a.yaml")
+        assert c.is_yaml_file("dir/.yamllint")
+        assert !c.is_yaml_file("dir/a.json")
+        let custom = load_config_text("yaml-files: ['*.conf']\nrules: {}")?
+        assert custom.is_yaml_file("x.conf")
+        assert !custom.is_yaml_file("x.yaml")
+        std.sys.write_text("base.yaml", "yaml-files: ['*.conf']")?
+        let child = load_config_text("extends: base.yaml")?
+        assert child.is_yaml_file("x.yaml")
+        assert !child.is_yaml_file("x.conf")
+    }
+}
+
+test "plain scalars resolve like PyYAML" {
+    assert resolve_plain("yes") == .Bool(true)
+    assert resolve_plain("Off") == .Bool(false)
+    assert resolve_plain("~") == .Null
+    assert resolve_plain("010") == .Int(8)
+    assert resolve_plain("0x1F") == .Int(31)
+    assert resolve_plain("1_000") == .Int(1000)
+    assert resolve_plain("-3") == .Int(-3)
+    assert resolve_plain("1.5") == .Float("1.5")
+    assert resolve_plain("1.2.3") == .Str("1.2.3")
+    assert resolve_plain("enable") == .Str("enable")
+}

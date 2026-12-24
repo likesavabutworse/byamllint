@@ -1,0 +1,155 @@
+/// The rules that look at one line at a time: `line-length`, `trailing-spaces`, `empty-lines`,
+/// `new-line-at-end-of-file` and `new-lines`. Each returns the problem it finds on `line`, if any,
+/// without its rule or level (the linter adds those).
+namespace byamllint
+
+priv fn at(line: Line, column: u64, move desc: str) -> Option<Problem> {
+    .Some(Problem { line: line.no, column, desc })
+}
+
+/// A column from a possibly negative configured limit (yamllint prints whatever `max + 1` is;
+/// columns below 1 cannot be shown here and clamp to 0).
+priv fn col_of(v: i64) -> u64 {
+    if v < 0 { 0 } else { v.to_u64() }
+}
+
+/// Options of `line-length`.
+@derive(Copy, Eq, Show)
+pub struct LineLengthOpts {
+    pub max: i64 = 80
+    pub allow_non_breakable_words: bool = true
+    pub allow_non_breakable_inline_mappings: bool = false
+}
+
+/// `line-length`: lines longer than `max` characters. With `allow-non-breakable-words`, a line
+/// whose text after indentation (and after `#`s or `- `) has no space is allowed: a long URL or
+/// path cannot be broken. `allow-non-breakable-inline-mappings` implies it.
+pub fn check_line_length(src: [u8], line: Line, o: LineLengthOpts) -> Option<Problem> {
+    let length = char_count(src, line.start, line.end).to_i64()
+    if length <= o.max { return .None }
+    let allow_words = o.allow_non_breakable_words || o.allow_non_breakable_inline_mappings
+    if allow_words {
+        let start = line.start
+        while start < line.end && src[start] == ' ' { start += 1 }
+        if start != line.end {
+            if src[start] == '#' {
+                while start < src.len() && src[start] == '#' { start += 1 }
+                start += 1
+            } else if src[start] == '-' {
+                start += 2
+            }
+            if !has_space(src, start, line.end) { return .None }
+            if o.allow_non_breakable_inline_mappings && is_non_breakable_inline_mapping(src, line) {
+                return .None
+            }
+        }
+    }
+    at(line, col_of(o.max + 1), move "line too long ($length > ${o.max} characters)")
+}
+
+/// Whether a space lies in `src[a..b]` (Python's `find(' ', a, b) != -1`; empty when `a >= b`).
+priv fn has_space(src: [u8], a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        if src[i] == ' ' { return true }
+        i += 1
+    }
+    false
+}
+
+/// yamllint scans the line alone with PyYAML and allows it when it is a block mapping whose
+/// first value is a scalar with no space from that scalar to the end of the line. Without a
+/// scanner this approximates it: `key: value` where the value runs to the end with no space.
+priv fn is_non_breakable_inline_mapping(src: [u8], line: Line) -> bool {
+    let i = line.start
+    while i < line.end && (src[i] == ' ' || src[i] == '-') {
+        if src[i] == '-' && !(i + 1 < line.end && src[i + 1] == ' ') { break }
+        i += 1
+    }
+    if i >= line.end || src[i] == '#' { return false }
+    // The key runs to the first `: `.
+    while i + 1 < line.end && !(src[i] == ':' && src[i + 1] == ' ') { i += 1 }
+    if i + 1 >= line.end { return false }
+    i += 1
+    while i < line.end && src[i] == ' ' { i += 1 }
+    if i >= line.end { return false }
+    !has_space(src, i, line.end)
+}
+
+/// `trailing-spaces`: spaces or tabs at the end of a line.
+pub fn check_trailing_spaces(src: [u8], line: Line) -> Option<Problem> {
+    if line.end == 0 { return .None }
+    let pos = line.end
+    while pos > line.start && is_py_space(src[pos - 1]) { pos -= 1 }
+    if pos != line.end && (src[pos] == ' ' || src[pos] == '\t') {
+        return at(line, char_count(src, line.start, pos) + 1, move "trailing spaces")
+    }
+    .None
+}
+
+/// Python's `string.whitespace`.
+priv fn is_py_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C
+}
+
+/// Options of `empty-lines`.
+@derive(Copy, Eq, Show)
+pub struct EmptyLinesOpts {
+    pub max: i64 = 2
+    pub max_start: i64 = 0
+    pub max_end: i64 = 0
+}
+
+/// `empty-lines`: too many blank lines in a row, reported once on the last of them. Blank lines
+/// at the start count against `max-start` and those before the final newline against `max-end`.
+pub fn check_empty_lines(src: [u8], line: Line, o: EmptyLinesOpts) -> Option<Problem> {
+    let n = src.len()
+    if !(line.start == line.end && line.end < n) { return .None }
+    // Only the last blank line of a run reports.
+    if bytes_at(src, line.end, "\n\n") { return .None }
+    if bytes_at(src, line.end, "\r\n\r\n") { return .None }
+
+    let blank: i64 = 0
+    let start = line.start
+    while start >= 2 && src[start - 2] == '\r' && src[start - 1] == '\n' {
+        blank += 1
+        start -= 2
+    }
+    while start >= 1 && src[start - 1] == '\n' {
+        blank += 1
+        start -= 1
+    }
+    let max = o.max
+    if start == 0 {
+        blank += 1
+        max = o.max_start
+    }
+    let at_end = (line.end + 1 == n && src[line.end] == '\n')
+        || (line.end + 2 == n && bytes_at(src, line.end, "\r\n"))
+    if at_end {
+        // A file holding just "\n" is fine.
+        if line.end == 0 { return .None }
+        max = o.max_end
+    }
+    if blank > max { return at(line, 1, "too many blank lines ($blank > $max)") }
+    .None
+}
+
+/// `new-line-at-end-of-file`: the last line must end with a newline.
+pub fn check_new_line_at_end_of_file(src: [u8], line: Line) -> Option<Problem> {
+    if line.end == src.len() && line.end > line.start {
+        return at(line, char_count(src, line.start, line.end) + 1, move "no new line character at the end of file")
+    }
+    .None
+}
+
+/// `new-lines`: the first line break must be `newline` (`"\n"` or `"\r\n"`); `shown` is how the
+/// message spells it.
+pub fn check_new_lines(src: [u8], line: Line, newline: str, shown: str) -> Option<Problem> {
+    if line.start == 0 && src.len() > line.end {
+        if !bytes_at(src, line.end, newline) {
+            return at(line, char_count(src, line.start, line.end) + 1, move "wrong new line character: expected $shown")
+        }
+    }
+    .None
+}

@@ -1,0 +1,89 @@
+/// Reading a file's bytes the way yamllint decodes them, and splitting them into lines.
+namespace byamllint
+
+/// The input is not text yamllint could decode.
+@derive(Eq, Show)
+pub struct DecodeError {
+    pub msg: str
+}
+
+/// The text of `raw` without a leading UTF-8 byte order mark. yamllint decodes with
+/// `utf_8_sig`, so the mark is not part of the text and does not count towards columns.
+/// UTF-16 and UTF-32 input (which yamllint also accepts) is refused for now.
+pub fn decode(raw: [u8]) -> [u8] from { raw } fails { DecodeError } {
+    let n = raw.len()
+    if n >= 2 && ((raw[0] == 0xFE && raw[1] == 0xFF) || (raw[0] == 0xFF && raw[1] == 0xFE)) {
+        fail DecodeError { msg: "UTF-16 input is not supported yet" }
+    }
+    if (n >= 2 && raw[0] == 0) || (n >= 4 && raw[1] == 0) {
+        fail DecodeError { msg: "UTF-16 and UTF-32 input is not supported yet" }
+    }
+    let body: [u8] = if n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { raw[3..] } else { raw }
+    if !body.is_valid_utf8() {
+        fail DecodeError { msg: "input is not valid UTF-8" }
+    }
+    body
+}
+
+/// One line of a buffer: 1-based number and byte offsets `[start, end)`, without the `\n` that
+/// ends it or a `\r` just before that `\n` (yamllint's `parser.Line`).
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub no: u64
+    pub start: u64
+    pub end: u64
+}
+
+/// Where the line after `prev` starts, or `src.len() + 1` when `prev` was the last line.
+pub fn next_line_start(src: [u8], prev: Line) -> u64 {
+    // `end` sits before an optional `\r`, then the `\n`.
+    let at = prev.end
+    if at < src.len() && src[at] == '\r' && at + 1 < src.len() && src[at + 1] == '\n' { at + 2 }
+    else { at + 1 }
+}
+
+/// The line starting at byte `start` with number `no`. There is always a last line, which may be
+/// empty, after the final `\n`.
+pub fn line_at(src: [u8], start: u64, no: u64) -> Line {
+    let i = start
+    let n = src.len()
+    while i < n && src[i] != '\n' { i += 1 }
+    let end = if i < n && i > start && src[i - 1] == '\r' { i - 1 } else { i }
+    Line { no, start, end }
+}
+
+/// Every line of `src`, as yamllint's `line_generator` yields them.
+pub fn split_lines(src: [u8]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let start: u64 = 0
+    let no: u64 = 1
+    loop {
+        let l = line_at(src, start, no)
+        out.push(l)
+        let next = next_line_start(src, l)
+        if next > src.len() { break }
+        start = next
+        no += 1
+    }
+    out
+}
+
+/// How many Unicode characters lie in `src[a..b]`, which must be valid UTF-8. yamllint works on
+/// decoded Python strings, so its lengths and columns count characters, not bytes.
+pub fn char_count(src: [u8], a: u64, b: u64) -> u64 {
+    let count: u64 = 0
+    for i in a..b {
+        if (src[i] & 0xC0) != 0x80 { count += 1 }
+    }
+    count
+}
+
+/// Whether `src[a..b]` holds the bytes of `word`.
+pub fn bytes_at(src: [u8], a: u64, word: str) -> bool {
+    let w: [u8] = word
+    if a + w.len() > src.len() { return false }
+    for i in 0..w.len() {
+        if src[a + i] != w[i] { return false }
+    }
+    true
+}

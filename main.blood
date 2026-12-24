@@ -1,0 +1,376 @@
+/// `byamllint`: a YAML linter compatible with yamllint's command line, configuration and output.
+namespace byamllint
+
+pub const VERSION: str = "0.1.0"
+
+/// Parsed command-line options (yamllint's argparse setup).
+pub struct Args {
+    pub files: Vec<str> = []
+    pub stdin: bool = false
+    pub config_file: Option<str> = .None
+    pub config_data: Option<str> = .None
+    pub list_files: bool = false
+    pub format: Format = .Auto
+    pub strict: bool = false
+    pub no_warnings: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+/// The command line was wrong; `msg` follows `byamllint: error: `.
+@derive(Eq, Show)
+pub struct UsageError {
+    pub msg: str
+}
+
+pub const USAGE: str = "usage: byamllint [-h] [-] [-c CONFIG_FILE | -d CONFIG_DATA] [--list-files] [-f {parsable,standard,colored,github,auto}] [-s] [--no-warnings] [-v] [FILE_OR_DIR ...]"
+
+priv const HELP: str = """
+    A linter for YAML files. byamllint does not only check for syntax validity, but for weirdnesses like key repetition and cosmetic problems such as lines length, trailing spaces, indentation, etc.
+
+    positional arguments:
+      FILE_OR_DIR           files to check
+
+    options:
+      -h, --help            show this help message and exit
+      -                     read from standard input
+      -c, --config-file CONFIG_FILE
+                            path to a custom configuration
+      -d, --config-data CONFIG_DATA
+                            custom configuration (as YAML source)
+      --list-files          list files to lint and exit
+      -f, --format {parsable,standard,colored,github,auto}
+                            format for parsing output
+      -s, --strict          return non-zero exit code on warnings as well as errors
+      --no-warnings         output only error level problems
+      -v, --version         show program's version number and exit
+    """
+
+/// Parses `argv` (without the program name) the way yamllint's argparse parser does.
+pub fn parse_args(argv: [str]) -> Args fails { UsageError } {
+    let a = Args {}
+    let i: u64 = 0
+    let only_positional = false
+    while i < argv.len() {
+        let arg = argv[i]
+        i += 1
+        if only_positional || arg == "-" || !arg.starts_with("-") {
+            if arg == "-" && !only_positional { a.stdin = true } else { a.files.push(arg.clone()) }
+            continue
+        }
+        if arg == "--" {
+            only_positional = true
+            continue
+        }
+        if arg.starts_with("--") {
+            // `--flag value` or `--flag=value`.
+            let name: str = arg.clone()
+            let inline: Option<str> = .None
+            if (try arg.find("=")).ok() is .Some(eq) {
+                name = arg[..eq].clone()
+                inline = .Some(arg[eq + 1..].clone())
+            }
+            if takes_value(name) {
+                let value: str = match inline {
+                    .Some(v) => v,
+                    .None => next_value(argv, mut i, name)?,
+                }
+                set_value(mut a, name, value)?
+            } else if inline is .Some(_) {
+                fail UsageError { msg: "argument $name: ignored explicit argument" }
+            } else {
+                set_flag(mut a, name, arg)?
+            }
+            continue
+        }
+        // Short flags, bundled or not (`-s`, `-sv`, `-fparsable`, `-sc FILE`): a flag that takes
+        // a value uses the rest of the word, or the next word when nothing is left.
+        let b: [u8] = arg
+        let j: u64 = 1
+        while j < b.len() {
+            if b[j] >= 0x80 { fail UsageError { msg: "unrecognized arguments: $arg" } }
+            let flag: str = "-${arg[j..j + 1]}"
+            if takes_value(flag) {
+                let value: str = if j + 1 < b.len() { arg[j + 1..].clone() } else { next_value(argv, mut i, flag)? }
+                set_value(mut a, flag, value)?
+                break
+            }
+            set_flag(mut a, flag, arg)?
+            j += 1
+        }
+    }
+    if a.help || a.version { return a }
+    if a.stdin && !a.files.is_empty() {
+        fail UsageError { msg: "argument -: not allowed with argument FILE_OR_DIR" }
+    }
+    if !a.stdin && a.files.is_empty() {
+        fail UsageError { msg: "one of the arguments FILE_OR_DIR - is required" }
+    }
+    a
+}
+
+priv fn takes_value(name: str) -> bool {
+    match name {
+        "-c" | "--config-file" | "-d" | "--config-data" | "-f" | "--format" => true,
+        _ => false,
+    }
+}
+
+/// The word after a flag that needs a value, which must not look like another flag.
+priv fn next_value(argv: [str], mut i: u64, name: str) -> str fails { UsageError } {
+    if i < argv.len() && !(argv[i].starts_with("-") && argv[i] != "-") {
+        let v = argv[i].clone()
+        i += 1
+        return v
+    }
+    fail UsageError { msg: "argument ${long_form(name)}: expected one argument" }
+}
+
+priv fn set_value(mut a: Args, name: str, move value: str) fails { UsageError } {
+    match name {
+        "-c" | "--config-file" => {
+            if a.config_data is .Some(_) { fail UsageError { msg: "argument -c/--config-file: not allowed with argument -d/--config-data" } }
+            a.config_file = .Some(value)
+        }
+        "-d" | "--config-data" => {
+            if a.config_file is .Some(_) { fail UsageError { msg: "argument -d/--config-data: not allowed with argument -c/--config-file" } }
+            a.config_data = .Some(value)
+        }
+        _ => {
+            let .Some(f) = Format.parse(value) else {
+                fail UsageError { msg: "argument -f/--format: invalid choice: '$value' (choose from parsable, standard, colored, github, auto)" }
+            }
+            a.format = f
+        }
+    }
+}
+
+priv fn long_form(name: str) -> str {
+    match name {
+        "-c" | "--config-file" => "-c/--config-file",
+        "-d" | "--config-data" => "-d/--config-data",
+        "-f" | "--format" => "-f/--format",
+        _ => name.clone(),
+    }
+}
+
+priv fn set_flag(mut a: Args, name: str, arg: str) fails { UsageError } {
+    match name {
+        "-h" | "--help" => a.help = true,
+        "-v" | "--version" => a.version = true,
+        "-s" | "--strict" => a.strict = true,
+        "--no-warnings" => a.no_warnings = true,
+        "--list-files" => a.list_files = true,
+        _ => fail UsageError { msg: "unrecognized arguments: $arg" },
+    }
+}
+
+/// Whether `path` is a directory (following symlinks, like `os.path.isdir`).
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+/// Whether `path` is a regular file (following symlinks, like `os.path.isfile`).
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+/// `os.path.join` for a directory and a name.
+priv fn join(dir: str, name: str) -> str {
+    if dir.is_empty() || dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// The files to lint: each argument that is not a directory as given, and the YAML files under
+/// each directory that is (yamllint's `find_files_recursively` over `os.walk`: a directory's files
+/// before its subdirectories, symlinked directories not entered).
+pub fn find_files(items: [str], conf: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for item in items {
+        if is_dir(item) { walk_dir(item, conf, mut out) } else { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn walk_dir(dir: str, conf: Config, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let subdirs: Vec<str> = []
+    for e in entries {
+        let path = join(dir, e.name)
+        let entry_is_dir = match e.kind {
+            .Dir => true,
+            .Symlink => {
+                // A link to a directory is listed with the directories but never entered.
+                if is_dir(path) { continue }
+                false
+            }
+            _ => false,
+        }
+        if entry_is_dir {
+            subdirs.push(path)
+        } else if conf.is_yaml_file(path) && !conf.is_file_ignored(path) {
+            out.push(path)
+        }
+    }
+    for d in subdirs { walk_dir(d, conf, mut out) }
+}
+
+/// The configuration to use: `-d`, `-c`, a project file (`.yamllint`, `.yamllint.yaml` or
+/// `.yamllint.yml` here or in a parent, stopping at the home directory), the user's file, or the
+/// `default` preset.
+pub fn resolve_config(a: Args) -> Config needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    if a.config_data is .Some(data) {
+        let text = if !data.is_empty() && !data.contains(":") { "extends: $data" } else { data.clone() }
+        return load_config_text(text)?
+    }
+    if a.config_file is .Some(path) { return load_config_file(path)? }
+    if find_project_config() is .Some(path) { return load_config_file(path)? }
+    let user = user_config_path()
+    if is_file(user) { return load_config_file(user)? }
+    load_config_text("extends: default")?
+}
+
+priv fn find_project_config() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let home: str = std.sys.home_dir() ?? ""
+    let home_abs: str = if home.is_empty() { "" } else { std.sys.Fs.resolve(home) ?? home }
+    let dir: str = "."
+    for _ in 0..256 {
+        for name in [".yamllint", ".yamllint.yaml", ".yamllint.yml"] {
+            let candidate = join(dir, name)
+            if is_file(candidate) { return .Some(candidate) }
+        }
+        let abs: str = std.sys.Fs.resolve(dir) ?? return .None
+        if abs == home_abs || abs == "/" { return .None }
+        dir = join(dir, "..")
+    }
+    .None
+}
+
+priv fn user_config_path() -> str needs { std.sys.Env } {
+    let home: str = std.sys.home_dir() ?? "~"
+    if std.sys.Env.var("YAMLLINT_CONFIG_FILE") is .Some(p) {
+        return if p == "~" { home } else if p.starts_with("~/") { join(home, p[2..]) } else { p }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) { return join(join(x, "yamllint"), "config") }
+    join(home, ".config/yamllint/config")
+}
+
+/// The format `Auto` stands for in this environment.
+priv fn resolve_format(f: Format) -> Format needs { std.sys.Env, std.sys.Stdio } {
+    if !(f is .Auto) { return f }
+    if std.sys.Env.var("GITHUB_ACTIONS") is .Some(_) && std.sys.Env.var("GITHUB_WORKFLOW") is .Some(_) {
+        return .Github
+    }
+    if std.sys.Stdio.is_tty(1) { .Colored } else { .Standard }
+}
+
+/// What the run should exit with, from the highest problem level seen.
+pub fn exit_code(max: Option<Level>, strict: bool) -> u8 {
+    match max {
+        .Some(.Error) => 1,
+        .Some(.Warning) => if strict { 2 } else { 0 },
+        .None => 0,
+    }
+}
+
+/// Lints one buffer as `path` (empty for standard input) under `conf`.
+pub fn lint_bytes(raw: [u8], conf: Config, path: str) -> Vec<Problem> fails { DecodeError } {
+    let src = decode(raw)?
+    lint(src, conf, path)
+}
+
+priv fn max_level(a: Option<Level>, b: Option<Level>) -> Option<Level> {
+    if a is .Some(.Error) || b is .None { a } else { b }
+}
+
+/// Runs the command line `argv` and returns the exit status.
+pub fn run(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let a = parse_args(argv) catch {
+        UsageError { msg } => {
+            std.sys.Stdio.write_err_bytes("$USAGE\nbyamllint: error: $msg\n")?
+            return 2
+        }
+    }
+    if a.help {
+        std.sys.Stdio.write_out("$USAGE\n\n$HELP")?
+        return 0
+    }
+    if a.version {
+        std.sys.Stdio.write_out("byamllint $VERSION\n")?
+        return 0
+    }
+    let conf = resolve_config(a) catch {
+        ConfigError { msg } => {
+            std.sys.Stdio.write_err_bytes("$msg\n")?
+            return 255
+        }
+    }
+
+    if a.list_files {
+        let out: str = ""
+        for f in find_files(a.files, conf) {
+            if !conf.is_file_ignored(f) {
+                out.push(f)
+                out.push("\n")
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+        return 0
+    }
+
+    let format = resolve_format(a.format)
+    let w = std.io.StdoutWriter.with_capacity(65_536)
+    let max: Option<Level> = .None
+    for file in find_files(a.files, conf) {
+        let filepath: str = if file.starts_with("./") { file[2..].clone() } else { file.clone() }
+        let raw = std.sys.Fs.read(file) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.write_err_bytes("[Errno 2] No such file or directory: '$file'\n")?
+                w.finish()?
+                return 255
+            }
+        }
+        if conf.is_file_ignored(filepath) { continue }
+        let problems = lint_bytes(raw, conf, filepath) catch {
+            DecodeError { msg } => {
+                std.sys.Stdio.write_err_bytes("$file: $msg\n")?
+                w.finish()?
+                return 255
+            }
+        }
+        let text: str = ""
+        let level = show_problems(problems, file, format, a.no_warnings, mut text)
+        max = max_level(max, level)
+        w.write_str(text)?
+    }
+    if a.stdin {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let problems = lint_bytes(raw.view_of(), conf, "") catch {
+            DecodeError { msg } => {
+                std.sys.Stdio.write_err_bytes("stdin: $msg\n")?
+                w.finish()?
+                return 255
+            }
+        }
+        let text: str = ""
+        let level = show_problems(problems, "stdin", format, a.no_warnings, mut text)
+        max = max_level(max, level)
+        w.write_str(text)?
+    }
+    w.finish()?
+    exit_code(max, a.strict)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let argv = std.os.args()
+    try {
+        run(argv)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .BrokenPipe => 1,
+        e => {
+            std.sys.Stdio.eprintln("byamllint: $e")
+            1
+        }
+    }
+}

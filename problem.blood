@@ -1,0 +1,33 @@
+/// A lint problem and its severity, as yamllint reports them.
+namespace byamllint
+
+/// How serious a problem is. `Error` fails the run; `Warning` fails it only with `--strict`.
+@derive(Copy, Eq, Show)
+pub enum Level {
+    Warning
+    Error
+}
+
+/// The word yamllint prints for a level.
+pub fn Level.name(l: Level) -> str {
+    match l {
+        .Warning => "warning",
+        .Error => "error",
+    }
+}
+
+/// One problem: 1-based line and column (columns count Unicode characters, like yamllint),
+/// the description, the rule that found it (empty for a syntax error) and its level.
+@derive(Eq, Show)
+pub struct Problem {
+    pub line: u64
+    pub column: u64
+    pub desc: str
+    pub rule: str = ""
+    pub level: Level = .Error
+}
+
+/// The description followed by the rule in parentheses, as yamllint's `LintProblem.message`.
+pub fn Problem.message(p: Problem) -> str {
+    if p.rule.is_empty() { p.desc.clone() } else { "${p.desc} (${p.rule})" }
+}

@@ -1,0 +1,68 @@
+namespace byamllint
+
+priv fn sample_problem(level: Level, rule: str) -> Problem {
+    Problem { line: 3, column: 7, desc: "trailing spaces", rule: rule.clone(), level }
+}
+
+test "standard format pads columns like yamllint" {
+    assert format_standard(sample_problem(.Error, "trailing-spaces")) == "  3:7       error    trailing spaces  (trailing-spaces)"
+    assert format_standard(sample_problem(.Warning, "")) == "  3:7       warning  trailing spaces"
+}
+
+test "parsable and github formats" {
+    let p = sample_problem(.Warning, "trailing-spaces")
+    assert format_parsable(p, "a.yaml") == "a.yaml:3:7: [warning] trailing spaces (trailing-spaces)"
+    assert format_github(p, "a.yaml") == "::warning file=a.yaml,line=3,col=7::3:7 [trailing-spaces] trailing spaces"
+}
+
+test "show_problems frames each file and reports the highest level" {
+    let out: str = ""
+    let ps = [sample_problem(.Warning, "a"), sample_problem(.Error, "b")]
+    let max = show_problems(ps, "f.yaml", .Github, false, mut out)
+    assert max == .Some(.Error)
+    assert out.starts_with("::group::f.yaml\n")
+    assert out.ends_with("::endgroup::\n\n")
+    let quiet: str = ""
+    let hidden = show_problems([sample_problem(.Warning, "a")], "f.yaml", .Standard, true, mut quiet)
+    assert hidden == .Some(.Warning)
+    assert quiet == ""
+}
+
+test "exit codes follow levels and strict mode" {
+    assert exit_code(.None, true) == 0
+    assert exit_code(.Some(.Warning), false) == 0
+    assert exit_code(.Some(.Warning), true) == 2
+    assert exit_code(.Some(.Error), false) == 1
+}
+
+test "arguments parse like yamllint's" {
+    let a = parse_args(["-f", "parsable", "--strict", "a.yaml", "dir"])?
+    assert a.format == .Parsable
+    assert a.strict
+    assert a.files == ["a.yaml", "dir"]
+    let b = parse_args(["--format=github", "-sc", "conf.yaml", "-"])?
+    assert b.format == .Github
+    assert b.strict
+    assert b.config_file == .Some("conf.yaml")
+    assert b.stdin
+}
+
+test "argument errors" {
+    assert (try parse_args([])).is_err()
+    assert (try parse_args(["-", "a.yaml"])).is_err()
+    assert (try parse_args(["-c", "x", "-d", "y", "a"])).is_err()
+    assert (try parse_args(["-f", "xml", "a"])).is_err()
+    assert (try parse_args(["--bogus", "a"])).is_err()
+}
+
+test "directory walks list YAML files before subdirectories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d/sub")?
+        std.sys.write_text("d/sub/b.yaml", "b: 1\n")?
+        std.sys.write_text("d/a.yml", "a: 1\n")?
+        std.sys.write_text("d/notes.txt", "x\n")?
+        let conf = load_config_text("extends: default")?
+        let files = find_files(["d", "loose.txt"], conf)
+        assert files == ["d/a.yml", "d/sub/b.yaml", "loose.txt"]
+    }
+}

@@ -1,0 +1,230 @@
+/// The rules yamllint knows, with the options each accepts and their defaults. Validation uses
+/// this table for every rule, including rules whose checks are not written yet.
+namespace byamllint
+
+/// One thing an option value may be: any value of a type, or one exact value.
+@derive(Eq, Show)
+pub enum Accept {
+    AnyInt
+    AnyBool
+    AnyStr
+    Is(CVal)
+}
+
+/// What an option accepts, mirroring the shapes of yamllint's `CONF` tables.
+@derive(Eq, Show)
+pub enum OptKind {
+    /// `int`: an integer (a boolean passes too, as `isinstance(True, int)` holds in Python).
+    Int
+    /// `bool`.
+    Bool
+    /// A Python tuple: one of these types or values.
+    OneOf(Vec<Accept>)
+    /// A Python list: a list whose items are each one of these types or values.
+    ListOf(Vec<Accept>)
+}
+
+/// One option: its name, accepted values, default, and how yamllint's messages print the
+/// accepted values.
+@derive(Eq, Show)
+pub struct OptSpec {
+    pub name: str
+    pub kind: OptKind
+    pub default: CVal
+    pub shown: str
+}
+
+/// A rule's identifier and options.
+@derive(Eq, Show)
+pub struct RuleSpec {
+    pub id: str
+    pub opts: Vec<OptSpec>
+}
+
+priv fn int_opt(name: str, default: i64) -> OptSpec {
+    OptSpec { name: name.clone(), kind: .Int, default: .Int(default), shown: "int" }
+}
+
+priv fn bool_opt(name: str, default: bool) -> OptSpec {
+    OptSpec { name: name.clone(), kind: .Bool, default: .Bool(default), shown: "bool" }
+}
+
+priv fn s(text: str) -> CVal { .Str(text.clone()) }
+
+/// The values `truthy`'s `allowed-values` may list (YAML 1.1 booleans).
+pub fn truthy_values() -> Vec<str> {
+    ["YES", "Yes", "yes", "NO", "No", "no", "TRUE", "True", "true", "FALSE", "False", "false",
+        "ON", "On", "on", "OFF", "Off", "off"]
+}
+
+priv fn spaces_inside_opts() -> Vec<OptSpec> {
+    [
+        OptSpec {
+            name: "forbid"
+            kind: .OneOf([.AnyBool, .Is(s("non-empty"))])
+            default: .Bool(false)
+            shown: "(<class 'bool'>, 'non-empty')"
+        },
+        int_opt("min-spaces-inside", 0),
+        int_opt("max-spaces-inside", 0),
+        int_opt("min-spaces-inside-empty", -1),
+        int_opt("max-spaces-inside-empty", -1),
+    ]
+}
+
+/// Every rule, in yamllint's registry order.
+pub fn rule_specs() -> Vec<RuleSpec> {
+    let truthy_accept: Vec<Accept> = []
+    let truthy_shown: str = "["
+    let truthy_default: Vec<CVal> = [s("true"), s("false")]
+    let tv = truthy_values()
+    for i in 0..tv.len() {
+        truthy_accept.push(.Is(s(tv[i])))
+        if i > 0 { truthy_shown.push(", ") }
+        truthy_shown.push("'${tv[i]}'")
+    }
+    truthy_shown.push("]")
+    [
+        RuleSpec { id: "anchors", opts: [
+            bool_opt("forbid-undeclared-aliases", true),
+            bool_opt("forbid-duplicated-anchors", false),
+            bool_opt("forbid-unused-anchors", false),
+        ] },
+        RuleSpec { id: "braces", opts: spaces_inside_opts() },
+        RuleSpec { id: "brackets", opts: spaces_inside_opts() },
+        RuleSpec { id: "colons", opts: [int_opt("max-spaces-before", 0), int_opt("max-spaces-after", 1)] },
+        RuleSpec { id: "commas", opts: [
+            int_opt("max-spaces-before", 0),
+            int_opt("min-spaces-after", 1),
+            int_opt("max-spaces-after", 1),
+        ] },
+        RuleSpec { id: "comments", opts: [
+            bool_opt("require-starting-space", true),
+            bool_opt("ignore-shebangs", true),
+            int_opt("min-spaces-from-content", 2),
+        ] },
+        RuleSpec { id: "comments-indentation", opts: [] },
+        RuleSpec { id: "document-end", opts: [bool_opt("present", true)] },
+        RuleSpec { id: "document-start", opts: [bool_opt("present", true)] },
+        RuleSpec { id: "empty-lines", opts: [int_opt("max", 2), int_opt("max-start", 0), int_opt("max-end", 0)] },
+        RuleSpec { id: "empty-values", opts: [
+            bool_opt("forbid-in-block-mappings", true),
+            bool_opt("forbid-in-flow-mappings", true),
+            bool_opt("forbid-in-block-sequences", true),
+        ] },
+        RuleSpec { id: "float-values", opts: [
+            bool_opt("require-numeral-before-decimal", false),
+            bool_opt("forbid-scientific-notation", false),
+            bool_opt("forbid-nan", false),
+            bool_opt("forbid-inf", false),
+        ] },
+        RuleSpec { id: "hyphens", opts: [int_opt("max-spaces-after", 1)] },
+        RuleSpec { id: "indentation", opts: [
+            OptSpec {
+                name: "spaces"
+                kind: .OneOf([.AnyInt, .Is(s("consistent"))])
+                default: s("consistent")
+                shown: "(<class 'int'>, 'consistent')"
+            },
+            OptSpec {
+                name: "indent-sequences"
+                kind: .OneOf([.AnyBool, .Is(s("whatever")), .Is(s("consistent"))])
+                default: .Bool(true)
+                shown: "(<class 'bool'>, 'whatever', 'consistent')"
+            },
+            bool_opt("check-multi-line-strings", false),
+        ] },
+        RuleSpec { id: "key-duplicates", opts: [bool_opt("forbid-duplicated-merge-keys", false)] },
+        RuleSpec { id: "key-ordering", opts: [
+            OptSpec { name: "ignored-keys", kind: .ListOf([.AnyStr]), default: .List([]), shown: "[<class 'str'>]" },
+        ] },
+        RuleSpec { id: "line-length", opts: [
+            int_opt("max", 80),
+            bool_opt("allow-non-breakable-words", true),
+            bool_opt("allow-non-breakable-inline-mappings", false),
+        ] },
+        RuleSpec { id: "new-line-at-end-of-file", opts: [] },
+        RuleSpec { id: "new-lines", opts: [
+            OptSpec {
+                name: "type"
+                kind: .OneOf([.Is(s("unix")), .Is(s("dos")), .Is(s("platform"))])
+                default: s("unix")
+                shown: "('unix', 'dos', 'platform')"
+            },
+        ] },
+        RuleSpec { id: "octal-values", opts: [
+            bool_opt("forbid-implicit-octal", true),
+            bool_opt("forbid-explicit-octal", true),
+        ] },
+        RuleSpec { id: "quoted-strings", opts: [
+            OptSpec {
+                name: "quote-type"
+                kind: .OneOf([.Is(s("any")), .Is(s("single")), .Is(s("double")), .Is(s("consistent"))])
+                default: s("any")
+                shown: "('any', 'single', 'double', 'consistent')"
+            },
+            OptSpec {
+                name: "required"
+                kind: .OneOf([.Is(.Bool(true)), .Is(.Bool(false)), .Is(s("only-when-needed"))])
+                default: .Bool(true)
+                shown: "(True, False, 'only-when-needed')"
+            },
+            OptSpec { name: "extra-required", kind: .ListOf([.AnyStr]), default: .List([]), shown: "[<class 'str'>]" },
+            OptSpec { name: "extra-allowed", kind: .ListOf([.AnyStr]), default: .List([]), shown: "[<class 'str'>]" },
+            bool_opt("allow-quoted-quotes", false),
+            bool_opt("check-keys", false),
+        ] },
+        RuleSpec { id: "trailing-spaces", opts: [] },
+        RuleSpec { id: "truthy", opts: [
+            OptSpec {
+                name: "allowed-values"
+                kind: .ListOf(truthy_accept)
+                default: .List(truthy_default)
+                shown: truthy_shown
+            },
+            bool_opt("check-keys", true),
+        ] },
+    ]
+}
+
+/// Python's `==` between two loaded values, where `True == 1` and `False == 0`.
+pub fn py_eq(a: CVal, b: CVal) -> bool {
+    match (a, b) {
+        (.Bool(x), .Int(y)) => y == (if x { 1 } else { 0 }),
+        (.Int(x), .Bool(y)) => x == (if y { 1 } else { 0 }),
+        _ => a == b,
+    }
+}
+
+/// Whether `v` is one of `accepted`: `v in options or type(v) in options` in yamllint.
+pub fn accepts(accepted: [Accept], v: CVal) -> bool {
+    for a in accepted {
+        let ok = match a {
+            .AnyInt => v is .Int(_),
+            .AnyBool => v is .Bool(_),
+            .AnyStr => v is .Str(_),
+            .Is(x) => py_eq(x, v),
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Checks `rule`'s extra constraints after defaults are filled (yamllint's `VALIDATE`); returns
+/// the message, or `""` when the options are consistent.
+pub fn validate_extra(id: str, opts: [CEntry]) -> str {
+    if id != "quoted-strings" { return "" }
+    let required = find_entry(opts, "required")
+    let required_true = required is .Some(.Bool(true))
+    let required_false = required is .Some(.Bool(false))
+    let allowed_n = list_len(find_entry(opts, "extra-allowed"))
+    let required_n = list_len(find_entry(opts, "extra-required"))
+    if required_true && allowed_n > 0 { return "cannot use both \"required: true\" and \"extra-allowed\"" }
+    if required_true && required_n > 0 { return "cannot use both \"required: true\" and \"extra-required\"" }
+    if required_false && allowed_n > 0 { return "cannot use both \"required: false\" and \"extra-allowed\"" }
+    ""
+}
+
+priv fn list_len(v: Option<view CVal>) -> u64 {
+    if v is .Some(.List(items)) { items.len() } else { 0 }
+}

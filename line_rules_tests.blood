@@ -1,0 +1,109 @@
+namespace byamllint
+
+/// The problems the line rules of `config` find in `text`, as `line:col rule` strings.
+priv fn found(text: str, config: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let conf = load_config_text(config) ?? Config { rules: [], ignore: [], yaml_files: [], locale: .None }
+        let out: Vec<str> = []
+        for p in lint(text, conf, "x.yaml") {
+            out.push("${p.line}:${p.column} ${p.rule}")
+        }
+        out
+    }
+}
+
+priv const ALL: str = "rules: {line-length: enable, trailing-spaces: enable, empty-lines: enable, new-line-at-end-of-file: enable, new-lines: enable}"
+
+test "clean input has no problems" {
+    assert found("a: 1\nb: [x, y]\n", ALL).len() == 0
+}
+
+test "line-length counts characters, not bytes" {
+    // 78 two-byte characters plus `k: ` is 81 characters but 159 bytes.
+    let long: str = "k: "
+    for _ in 0..78 { long.push("é") }
+    let t = "$long\n"
+    assert found(t, "rules: {line-length: {allow-non-breakable-words: false}}") == ["1:81 line-length"]
+    let ok: str = "k: "
+    for _ in 0..77 { ok.push("é") }
+    assert found("$ok\n", "rules: {line-length: {allow-non-breakable-words: false}}").len() == 0
+}
+
+test "line-length allows one long word unless told not to" {
+    let word: str = ""
+    for _ in 0..100 { word.push("x") }
+    assert found("- $word\n", "rules: {line-length: enable}").len() == 0
+    assert found("# $word\n", "rules: {line-length: enable}").len() == 0
+    assert found("    $word\n", "rules: {line-length: enable}").len() == 0
+    assert found("key: $word\n", "rules: {line-length: enable}") == ["1:81 line-length"]
+    assert found("- $word\n", "rules: {line-length: {allow-non-breakable-words: false}}") == ["1:81 line-length"]
+}
+
+test "line-length inline mappings with a long value" {
+    let word: str = ""
+    for _ in 0..100 { word.push("x") }
+    let conf = "rules: {line-length: {allow-non-breakable-inline-mappings: true}}"
+    assert found("key: $word\n", conf).len() == 0
+    assert found("key: $word and more\n", conf) == ["1:81 line-length"]
+}
+
+test "line-length honors max" {
+    assert found("abc def\n", "rules: {line-length: {max: 5}}") == ["1:6 line-length"]
+    assert found("abcde\n", "rules: {line-length: {max: 5}}").len() == 0
+}
+
+test "trailing spaces and tabs" {
+    assert found("a: 1 \nb: 2\t\nc: 3\n", ALL) == ["1:5 trailing-spaces", "2:5 trailing-spaces"]
+    assert found("a: 1\r\n", "rules: {trailing-spaces: enable}").len() == 0
+    assert found("   \n", "rules: {trailing-spaces: enable}") == ["1:1 trailing-spaces"]
+}
+
+test "empty lines report the last of a run" {
+    assert found("a: 1\n\n\n\nb: 2\n", ALL) == ["4:1 empty-lines"]
+    assert found("a: 1\n\n\nb: 2\n", ALL).len() == 0
+    assert found("\na: 1\n", ALL) == ["1:1 empty-lines"]
+    assert found("a: 1\n\n", ALL) == ["2:1 empty-lines"]
+    assert found("\n", ALL).len() == 0
+    assert found("\n\n", "rules: {empty-lines: {max-start: 1, max-end: 1}}") == ["2:1 empty-lines"]
+}
+
+test "empty lines with windows line breaks" {
+    let conf = "rules: {empty-lines: enable}"
+    assert found("a: 1\r\n\r\n\r\n\r\nb: 2\r\n", conf) == ["4:1 empty-lines"]
+    assert found("a: 1\r\n\r\n", conf) == ["2:1 empty-lines"]
+}
+
+test "missing newline at end of file" {
+    assert found("a: 1", ALL) == ["1:5 new-line-at-end-of-file"]
+    assert found("", ALL).len() == 0
+    assert found("a: ü", ALL) == ["1:5 new-line-at-end-of-file"]
+}
+
+test "new-lines checks the first line break" {
+    assert found("a: 1\r\nb: 2\n", "rules: {new-lines: enable}") == ["1:5 new-lines"]
+    assert found("a: 1\nb: 2\r\n", "rules: {new-lines: enable}").len() == 0
+    assert found("a: 1\nb: 2\n", "rules: {new-lines: {type: dos}}") == ["1:5 new-lines"]
+    assert found("a: 1\r\n", "rules: {new-lines: {type: dos}}").len() == 0
+}
+
+test "problems on one line follow the configured rule order" {
+    let long: str = "k: "
+    for _ in 0..40 { long.push("a ") }
+    let t = "$long \n"
+    assert found(t, "rules: {trailing-spaces: enable, line-length: enable}") == ["1:83 trailing-spaces", "1:81 line-length"]
+    assert found(t, "rules: {line-length: enable, trailing-spaces: enable}") == ["1:81 line-length", "1:83 trailing-spaces"]
+}
+
+test "disable-file turns the file off" {
+    assert found("# yamllint disable-file\na: 1 \n", ALL).len() == 0
+    assert found("#yamllint disable-file  \na: 1 \n", ALL).len() == 0
+    assert found("a: 1\n# yamllint disable-file\nb: 1 \n", ALL) == ["3:5 trailing-spaces"]
+}
+
+test "rule ignore patterns skip matching paths" {
+    provide { std.sys.MemFs } {
+        let conf = load_config_text("rules: {trailing-spaces: {ignore: ['x.yaml']}}")?
+        assert lint("a: 1 \n", conf, "x.yaml").len() == 0
+        assert lint("a: 1 \n", conf, "y.yaml").len() == 1
+    }
+}
