@@ -57,23 +57,21 @@ priv fn has_space(src: [u8], a: u64, b: u64) -> bool {
     false
 }
 
-/// yamllint scans the line alone with PyYAML and allows it when it is a block mapping whose
-/// first value is a scalar with no space from that scalar to the end of the line. Without a
-/// scanner this approximates it: `key: value` where the value runs to the end with no space.
+/// Whether the line, scanned on its own, holds a block mapping whose first `:` directly
+/// followed by a scalar has no space from that scalar to the end of the line (`key: http://`
+/// `long/url`, also `key: {a: http://long/url}`). Tokens after a scan error do not count.
 priv fn is_non_breakable_inline_mapping(src: [u8], line: Line) -> bool {
-    let i = line.start
-    while i < line.end && (src[i] == ' ' || src[i] == '-') {
-        if src[i] == '-' && !(i + 1 < line.end && src[i + 1] == ' ') { break }
-        i += 1
+    let text: [u8] = src[line.start..line.end]
+    let s = scan(text)
+    let in_mapping = false
+    for k in 0..s.tokens.len() {
+        let t = s.tokens[k]
+        if t.kind is .BlockMappingStart { in_mapping = true }
+        if !in_mapping || !(t.kind is .Value) || k + 1 >= s.tokens.len() { continue }
+        let next = s.tokens[k + 1]
+        if next.kind is .Scalar { return !has_space(text, next.start.offset, text.len()) }
     }
-    if i >= line.end || src[i] == '#' { return false }
-    // The key runs to the first `: `.
-    while i + 1 < line.end && !(src[i] == ':' && src[i + 1] == ' ') { i += 1 }
-    if i + 1 >= line.end { return false }
-    i += 1
-    while i < line.end && src[i] == ' ' { i += 1 }
-    if i >= line.end { return false }
-    !has_space(src, i, line.end)
+    false
 }
 
 /// `trailing-spaces`: spaces or tabs at the end of a line.

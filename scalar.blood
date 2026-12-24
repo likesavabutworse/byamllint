@@ -1,0 +1,276 @@
+/// Decoding a scalar token's value from its source span (YAML 1.2.2 chapters 7 and 8): line
+/// folding, quote escapes, block scalar indentation and chomping.
+namespace byamllint
+
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' }
+priv fn is_nl(c: u8) -> bool { c == '\n' || c == '\r' }
+
+/// One line of a span: byte range without its break, and whether a break ends it.
+@derive(Copy)
+priv struct SpanLine {
+    start: u64
+    end: u64
+    broken: bool
+}
+
+priv fn span_lines(src: [u8], a: u64, b: u64) -> Vec<SpanLine> {
+    let out: Vec<SpanLine> = []
+    let i = a
+    let start = a
+    while i < b {
+        let c = src[i]
+        if is_nl(c) {
+            out.push(SpanLine { start, end: i, broken: true })
+            i += if c == '\r' && i + 1 < b && src[i + 1] == '\n' { 2 } else { 1 }
+            start = i
+            continue
+        }
+        i += 1
+    }
+    out.push(SpanLine { start, end: b, broken: false })
+    out
+}
+
+priv fn push_bytes(mut out: std.bytes.Bytes, src: [u8], a: u64, b: u64) {
+    if b > a { out.push_bytes(src[a..b]) }
+}
+
+/// The value of scalar `t` in `src`.
+pub fn scalar_text(src: [u8], t: Token) -> str {
+    let out = std.bytes.Bytes.new()
+    match t.style {
+        .Plain => fold_plain(src, t, mut out),
+        .Single => fold_quoted(src, t, mut out, false),
+        .Double => fold_quoted(src, t, mut out, true),
+        .Literal | .Folded => block_value(src, t, mut out),
+    }
+    out.into_str_lossy()
+}
+
+/// Plain scalars: each line trimmed, one break folds to a space, more breaks to newlines.
+priv fn fold_plain(src: [u8], t: Token, mut out: std.bytes.Bytes) {
+    let lines = span_lines(src, t.start.offset, t.end.offset)
+    let breaks: u64 = 0
+    let first = true
+    for l in lines {
+        let a = l.start
+        let b = l.end
+        while a < b && is_ws(src[a]) { a += 1 }
+        while b > a && is_ws(src[b - 1]) { b -= 1 }
+        if a == b && !first {
+            breaks += 1
+            continue
+        }
+        if !first {
+            if breaks == 0 { out.push_byte(' ') } else { for _ in 0..breaks { out.push_byte('\n') } }
+        }
+        push_bytes(mut out, src, a, b)
+        breaks = 0
+        first = false
+    }
+}
+
+/// Quoted scalars: the text between the quotes, folded like plain text except that spaces
+/// inside a line are kept and, in double quotes, escapes apply and an escaped break joins
+/// lines without a space.
+priv fn fold_quoted(src: [u8], t: Token, mut out: std.bytes.Bytes, double: bool) {
+    let i = t.start.offset + 1
+    let end = if t.end.offset > i { t.end.offset - 1 } else { i }
+    // Whitespace seen since the last content, written out only if content follows on the
+    // same line.
+    let pending_start = i
+    let pending = false
+    let breaks: u64 = 0
+    let in_break_run = false
+    while i < end {
+        let c = src[i]
+        if is_nl(c) {
+            // Trailing whitespace before a break is dropped.
+            pending = false
+            breaks += 1
+            in_break_run = true
+            i += if c == '\r' && i + 1 < end && src[i + 1] == '\n' { 2 } else { 1 }
+            // Leading whitespace on the next line is dropped too.
+            while i < end && is_ws(src[i]) { i += 1 }
+            continue
+        }
+        if in_break_run {
+            if breaks == 1 { out.push_byte(' ') } else { for _ in 1..breaks { out.push_byte('\n') } }
+            breaks = 0
+            in_break_run = false
+        }
+        if is_ws(c) {
+            if !pending {
+                pending = true
+                pending_start = i
+            }
+            i += 1
+            continue
+        }
+        if pending {
+            push_bytes(mut out, src, pending_start, i)
+            pending = false
+        }
+        if !double {
+            if c == '\'' && i + 1 < end && src[i + 1] == '\'' {
+                out.push_byte('\'')
+                i += 2
+                continue
+            }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c != '\\' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let e = if i + 1 < end { src[i + 1] } else { 0 }
+        if is_nl(e) {
+            // An escaped line break joins the lines with nothing between them.
+            i += 1
+            i += if e == '\r' && i + 1 < end && src[i + 1] == '\n' { 2 } else { 1 }
+            while i < end && is_ws(src[i]) { i += 1 }
+            continue
+        }
+        i += 2
+        let hex_len: u64 = match e {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            _ => 0,
+        }
+        if hex_len > 0 {
+            let cp: u32 = 0
+            for k in 0..hex_len {
+                let h = if i + k < end { src[i + k] } else { '0' }
+                let d: u32 = if h >= '0' && h <= '9' { (h - '0').to_u32() }
+                    else if h >= 'a' && h <= 'f' { (h - 'a').to_u32() + 10 }
+                    else if h >= 'A' && h <= 'F' { (h - 'A').to_u32() + 10 }
+                    else { 0 }
+                cp = cp * 16 + d
+            }
+            i += hex_len
+            push_code_point(mut out, cp)
+            continue
+        }
+        match e {
+            '0' => out.push_byte(0),
+            'a' => out.push_byte(0x07),
+            'b' => out.push_byte(0x08),
+            't' | '\t' => out.push_byte('\t'),
+            'n' => out.push_byte('\n'),
+            'v' => out.push_byte(0x0B),
+            'f' => out.push_byte(0x0C),
+            'r' => out.push_byte('\r'),
+            'e' => out.push_byte(0x1B),
+            'N' => push_code_point(mut out, 0x85),
+            '_' => push_code_point(mut out, 0xA0),
+            'L' => push_code_point(mut out, 0x2028),
+            'P' => push_code_point(mut out, 0x2029),
+            _ => out.push_byte(e),
+        }
+    }
+    if in_break_run {
+        if breaks == 1 { out.push_byte(' ') } else { for _ in 1..breaks { out.push_byte('\n') } }
+    }
+    if pending { push_bytes(mut out, src, pending_start, end) }
+}
+
+/// Appends code point `cp` as UTF-8 (an invalid one as U+FFFD).
+priv fn push_code_point(mut out: std.bytes.Bytes, cp: u32) {
+    let c: u32 = if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { 0xFFFD } else { cp }
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+/// Literal and folded block scalars.
+priv fn block_value(src: [u8], t: Token, mut out: std.bytes.Bytes) {
+    // Header: `|` or `>`, then chomping (`-`, `+`) and indentation indicators.
+    let i = t.start.offset + 1
+    let chomp: u8 = ' '
+    while i < t.end.offset && !is_nl(src[i]) && !is_ws(src[i]) && src[i] != '#' {
+        if src[i] == '-' || src[i] == '+' { chomp = src[i] }
+        i += 1
+    }
+    while i < t.end.offset && !is_nl(src[i]) { i += 1 }
+    if i >= t.end.offset { return }
+    i += if src[i] == '\r' && i + 1 < t.end.offset && src[i + 1] == '\n' { 2 } else { 1 }
+    let indent: u64 = if t.indent < 0 { 0 } else { t.indent.to_u64() }
+    let lines = span_lines(src, i, t.end.offset)
+    // The span ends at the start of the line after the scalar: drop that empty remainder. A
+    // last line of only spaces at the end of the input still counts as an empty line.
+    if lines.len() > 0 && !lines[lines.len() - 1].broken {
+        let last = lines[lines.len() - 1]
+        if last.start == last.end {
+            lines.truncate(lines.len() - 1)
+        } else if t.end.offset >= src.len() {
+            let k = last.start
+            while k < last.end && src[k] == ' ' { k += 1 }
+            if k == last.end { lines[lines.len() - 1].broken = true }
+        }
+    }
+
+    // Content lines are those longer than the indentation; the rest are empty lines.
+    let last_content: Option<u64> = .None
+    for k in 0..lines.len() {
+        if lines[k].end - lines[k].start > indent { last_content = .Some(k) }
+    }
+    let folded = t.style is .Folded
+    let content_end: u64 = match last_content { .Some(k) => k + 1, .None => 0 }
+    let pending_breaks: u64 = 0
+    let prev_normal = false
+    let started = false
+    for k in 0..content_end {
+        let l = lines[k]
+        let len = l.end - l.start
+        if len <= indent {
+            pending_breaks += 1
+            continue
+        }
+        let a = l.start + indent
+        let more_indented = is_ws(src[a])
+        if started {
+            if folded && prev_normal && !more_indented {
+                if pending_breaks == 0 { out.push_byte(' ') } else { for _ in 0..pending_breaks { out.push_byte('\n') } }
+            } else {
+                for _ in 0..(pending_breaks + 1) { out.push_byte('\n') }
+            }
+        } else {
+            for _ in 0..pending_breaks { out.push_byte('\n') }
+        }
+        push_bytes(mut out, src, a, l.end)
+        pending_breaks = 0
+        prev_normal = !more_indented
+        started = true
+    }
+
+    // Chomping: what happens to the final break and the empty lines after the content.
+    let trailing_breaks: u64 = 0
+    let content_broken = content_end > 0 && lines[content_end - 1].broken
+    for k in content_end..lines.len() {
+        if lines[k].broken { trailing_breaks += 1 }
+    }
+    match chomp {
+        '-' => {}
+        '+' => {
+            if content_broken { out.push_byte('\n') }
+            for _ in 0..trailing_breaks { out.push_byte('\n') }
+        }
+        _ => if content_broken { out.push_byte('\n') },
+    }
+}

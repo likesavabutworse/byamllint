@@ -1,0 +1,144 @@
+/// `# yamllint disable`, `enable` and `disable-line` comments, which turn rules off and on
+/// for parts of a file. Syntax errors cannot be turned off.
+namespace byamllint
+
+@derive(Copy, Eq, Show)
+priv enum DirectiveKind {
+    Disable
+    Enable
+    DisableLine
+}
+
+/// One directive comment: what it does, the rules it names (none means all rules), and the
+/// 1-based line it applies to (for `disable-line` alone on its line, the next line).
+priv struct Directive {
+    kind: DirectiveKind
+    rules: Vec<str>
+    line: u64
+}
+
+/// Whether `c` is whitespace for the directive syntax (Python's `\s` within a line).
+priv fn is_dir_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == 0x0B || c == 0x0C || c == '\r'
+}
+
+/// Parses `src[a..b]`, a comment, as a directive: `# yamllint KEYWORD( rule:NAME)*` followed
+/// only by whitespace.
+priv fn parse_directive(src: [u8], a: u64, b: u64) -> Option<(DirectiveKind, Vec<str>)> {
+    if !bytes_at(src, a, "# yamllint ") { return .None }
+    let i = a + 11
+    let kind: DirectiveKind = if bytes_at(src, i, "disable-line") {
+        i += 12
+        .DisableLine
+    } else if bytes_at(src, i, "disable") {
+        i += 7
+        .Disable
+    } else if bytes_at(src, i, "enable") {
+        i += 6
+        .Enable
+    } else {
+        return .None
+    }
+    if i > b { return .None }
+    let rules: Vec<str> = []
+    loop {
+        let j = i
+        while j < b && is_dir_space(src[j]) { j += 1 }
+        if j == b { return .Some((kind, rules)) }
+        if !bytes_at(src, i, " rule:") || i + 6 > b { return .None }
+        let name_start = i + 6
+        let k = name_start
+        while k < b && !is_dir_space(src[k]) { k += 1 }
+        if k == name_start { return .None }
+        let name = std.bytes.Bytes.new()
+        name.push_bytes(src[name_start..k])
+        rules.push(name.into_str_lossy())
+        i = k
+    }
+}
+
+/// The directives among `comments`, in source order.
+priv fn directives(src: [u8], comments: [Comment]) -> Vec<Directive> {
+    let out: Vec<Directive> = []
+    for c in comments {
+        let parsed = parse_directive(src, c.start.offset, c.end)
+        if parsed is .Some((kind, rules)) {
+            let line = c.start.line + 1
+            if kind is .DisableLine && comment_alone(src, c) { line += 1 }
+            out.push(Directive { kind, rules, line })
+        }
+    }
+    out
+}
+
+/// Whether only blanks precede comment `c` on its line.
+priv fn comment_alone(src: [u8], c: Comment) -> bool {
+    let i = c.start.offset - c.start.col
+    while i < c.start.offset {
+        if src[i] != ' ' && src[i] != '\t' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn names_contain(names: [str], id: str) -> bool {
+    for n in names {
+        if n == id { return true }
+    }
+    false
+}
+
+/// The rules a directive names that are among `all`; every one of `all` when it names none.
+priv fn named_rules(d: Directive, all: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in all {
+        if d.rules.is_empty() || names_contain(d.rules, id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// Drops the problems that directives in `comments` turn off. `problems` are in line order;
+/// `all` lists the ids of the rules that ran.
+pub fn apply_directives(src: [u8], comments: [Comment], move problems: Vec<Problem>, all: [str]) -> Vec<Problem> {
+    let ds = directives(src, comments)
+    if ds.is_empty() { return problems }
+    let out: Vec<Problem> = []
+    // Rules off from `disable`/`enable` directives up to the current line.
+    let off: Vec<str> = []
+    let next: u64 = 0
+    for p in problems {
+        if p.rule == "syntax" {
+            out.push(p.clone())
+            continue
+        }
+        // `disable` and `enable` take effect on their own line.
+        while next < ds.len() && ds[next].line <= p.line {
+            let d = ds[next]
+            next += 1
+            match d.kind {
+                .Disable => {
+                    for id in named_rules(d, all) {
+                        if !names_contain(off, id) { off.push(id.clone()) }
+                    }
+                }
+                .Enable => {
+                    let names = named_rules(d, all)
+                    let kept: Vec<str> = []
+                    for id in off {
+                        if !names_contain(names, id) { kept.push(id.clone()) }
+                    }
+                    off = kept
+                }
+                .DisableLine => {}
+            }
+        }
+        if names_contain(off, p.rule) { continue }
+        let line_off = for d in ds {
+            if d.kind is .DisableLine && d.line == p.line && (d.rules.is_empty() || names_contain(d.rules, p.rule)) {
+                break true
+            }
+        } else { false }
+        if !line_off { out.push(p.clone()) }
+    }
+    out
+}

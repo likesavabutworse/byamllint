@@ -79,32 +79,66 @@ priv fn is_ascii_space(c: u8) -> bool {
     c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0B || c == 0x0C
 }
 
-/// Lints decoded text `src` from `path` (empty for standard input) and returns the problems in
-/// yamllint's order: line by line, and within a line in configuration order.
+/// Lints decoded text `src` from `path` (empty for standard input) and returns the problems
+/// line by line, within a line in configuration order, with a syntax error placed by its
+/// position among them.
 pub fn lint(src: [u8], conf: Config, path: str) -> Vec<Problem> {
     let problems: Vec<Problem> = []
     let first = line_at(src, 0, 1)
     if disables_file(src, first) { return problems }
+    let parsed = parse(src)
     let rules = active_line_rules(conf, path)
-    if rules.is_empty() { return problems }
 
-    let line = first
-    loop {
-        for r in rules {
-            let found: Option<Problem> = match r.kind {
-                .LineLength => check_line_length(src, line, r.line_length),
-                .TrailingSpaces => check_trailing_spaces(src, line),
-                .EmptyLines => check_empty_lines(src, line, r.empty_lines),
-                .NewLineAtEof => check_new_line_at_end_of_file(src, line),
-                .NewLines => check_new_lines(src, line, r.newline, r.newline_shown),
+    if !rules.is_empty() {
+        let line = first
+        loop {
+            for r in rules {
+                let found: Option<Problem> = match r.kind {
+                    .LineLength => check_line_length(src, line, r.line_length),
+                    .TrailingSpaces => check_trailing_spaces(src, line),
+                    .EmptyLines => check_empty_lines(src, line, r.empty_lines),
+                    .NewLineAtEof => check_new_line_at_end_of_file(src, line),
+                    .NewLines => check_new_lines(src, line, r.newline, r.newline_shown),
+                }
+                if found is .Some(p) {
+                    problems.push(Problem { rule: r.id.clone(), level: r.level, ..p })
+                }
             }
-            if found is .Some(p) {
-                problems.push(Problem { rule: r.id.clone(), level: r.level, ..p })
-            }
+            let next = next_line_start(src, line)
+            if next > src.len() { break }
+            line = line_at(src, next, line.no + 1)
         }
-        let next = next_line_start(src, line)
-        if next > src.len() { break }
-        line = line_at(src, next, line.no + 1)
     }
-    problems
+    if parsed.error is .Some(e) {
+        insert_syntax_error(mut problems, syntax_problem(e))
+    }
+    let ids: Vec<str> = []
+    for r in rules { ids.push(r.id.clone()) }
+    apply_directives(src, parsed.comments, problems, ids)
+}
+
+/// The problem reporting syntax error `e`.
+pub fn syntax_problem(e: SyntaxError) -> Problem {
+    Problem {
+        line: e.mark.line + 1
+        column: e.mark.col + 1
+        desc: "syntax error: ${e.msg}"
+        rule: "syntax"
+        level: .Error
+    }
+}
+
+/// Inserts syntax problem `s` before the first problem at or after its position.
+priv fn insert_syntax_error(mut problems: Vec<Problem>, move s: Problem) {
+    let i: u64 = 0
+    while i < problems.len() {
+        let p = problems[i]
+        if p.line > s.line || (p.line == s.line && p.column >= s.column) { break }
+        i += 1
+    }
+    if i >= problems.len() {
+        problems.push(s)
+        return
+    }
+    problems.insert(i, s.clone()) catch { NotFound { .. } => problems.push(s) }
 }

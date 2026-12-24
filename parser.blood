@@ -1,0 +1,394 @@
+/// A YAML 1.2.2 parser turning the scanner's tokens into events (stream, document,
+/// collection, scalar and alias), each with its source span and the token indices of its
+/// anchor, tag and scalar.
+namespace byamllint
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    StreamStart
+    StreamEnd
+    DocumentStart
+    DocumentEnd
+    SequenceStart
+    SequenceEnd
+    MappingStart
+    MappingEnd
+    Scalar
+    Alias
+}
+
+/// One event. Token indices are -1 when absent: an empty (null) node has no scalar token.
+@derive(Eq, Show)
+pub struct Event {
+    pub kind: EventKind
+    pub start: Mark
+    pub end: Mark
+    /// A document marker (`---`, `...`) was written; a collection is in flow style.
+    pub explicit: bool = false
+    pub flow: bool = false
+    pub anchor: i64 = -1
+    pub tag: i64 = -1
+    /// The scalar or alias token.
+    pub token: i64 = -1
+    /// For a document start, the indices of its directive tokens: [first, first + count).
+    pub directives: u64 = 0
+    pub directive_count: u64 = 0
+}
+
+/// The parse of a buffer: its tokens, comments and events up to the first error.
+pub struct Parsed {
+    pub tokens: Vec<Token>
+    pub comments: Vec<Comment>
+    pub events: Vec<Event>
+    pub error: Option<SyntaxError>
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    i: u64 = 0
+    events: Vec<Event> = []
+    depth: u64 = 0
+    /// Set when the scanner stopped early: reaching its last token reports this error.
+    scan_error: Option<SyntaxError> = .None
+}
+
+/// Nesting deeper than this is refused rather than risking the stack.
+priv const MAX_NESTING: u64 = 500
+
+/// Parses decoded UTF-8 text.
+pub fn parse(src: [u8]) -> Parsed {
+    let scanned = scan(src)
+    let p = Parser { tokens: scanned.tokens, scan_error: scanned.error }
+    let error: Option<SyntaxError> = .None
+    let r = try parse_stream(mut p)
+    if r is .Err(e) { error = .Some(e) }
+    Parsed { tokens: p.tokens, comments: scanned.comments, events: p.events, error }
+}
+
+/// The current token's kind; reaching the end of a truncated stream raises the scanner's error.
+priv fn peek(p: Parser) -> TokenKind fails { SyntaxError } {
+    if p.i >= p.tokens.len() {
+        if p.scan_error is .Some(e) { fail e.clone() }
+        fail SyntaxError { mark: last_mark(p), msg: "unexpected end of stream" }
+    }
+    p.tokens[p.i].kind
+}
+
+priv fn last_mark(p: Parser) -> Mark {
+    if p.tokens.len() == 0 { Mark { offset: 0, line: 0, col: 0 } } else { p.tokens[p.tokens.len() - 1].end }
+}
+
+priv fn tok(p: Parser) -> Token {
+    if p.i < p.tokens.len() { p.tokens[p.i] } else { Token { kind: .StreamEnd, start: last_mark(p), end: last_mark(p) } }
+}
+
+priv fn err_here(p: Parser, msg: str) -> SyntaxError {
+    SyntaxError { mark: tok(p).start, msg: msg.clone() }
+}
+
+priv fn emit(mut p: Parser, move e: Event) {
+    p.events.push(e)
+}
+
+priv fn parse_stream(mut p: Parser) fails { SyntaxError } {
+    let k = peek(p)?
+    if !(k is .StreamStart) { fail err_here(p, "did not find expected <stream-start>") }
+    let t = tok(p)
+    emit(mut p, Event { kind: .StreamStart, start: t.start, end: t.end })
+    p.i += 1
+    // A bare (implicit) document may start the stream or follow a `...` marker.
+    let bare_allowed = true
+    loop {
+        let k = peek(p)?
+        match k {
+            .StreamEnd => {
+                let t = tok(p)
+                emit(mut p, Event { kind: .StreamEnd, start: t.start, end: t.end })
+                p.i += 1
+                return
+            }
+            .DocumentEnd => {
+                // A `...` with no document before it.
+                p.i += 1
+                bare_allowed = true
+            }
+            _ => {
+                let ended = parse_document(mut p, bare_allowed)?
+                bare_allowed = ended
+            }
+        }
+    }
+}
+
+/// Parses one document; returns whether it ended with a `...` marker.
+priv fn parse_document(mut p: Parser, bare_allowed: bool) -> bool fails { SyntaxError } {
+    let start = tok(p).start
+    let first_directive = p.i
+    while peek(p)? is .VersionDirective || peek(p)? is .TagDirective || peek(p)? is .ReservedDirective {
+        p.i += 1
+    }
+    let directive_count = p.i - first_directive
+    let versions: u64 = 0
+    for k in first_directive..p.i {
+        if p.tokens[k].kind is .VersionDirective {
+            versions += 1
+            if versions > 1 {
+                fail SyntaxError { mark: p.tokens[k].start, msg: "found duplicate %YAML directive" }
+            }
+        }
+    }
+    let explicit = peek(p)? is .DocumentStart
+    if !explicit {
+        if directive_count > 0 { fail err_here(p, "did not find expected <document start>") }
+        if !bare_allowed { fail err_here(p, "did not find expected <document start>") }
+    }
+    let start_end = if explicit { tok(p).end } else { tok(p).start }
+    emit(mut p, Event {
+        kind: .DocumentStart, start: if explicit { tok(p).start } else { start }, end: start_end,
+        explicit, directives: first_directive, directive_count,
+    })
+    if explicit {
+        p.i += 1
+        if peek(p)? is .DocumentStart || peek(p)? is .DocumentEnd || peek(p)? is .StreamEnd
+            || peek(p)? is .VersionDirective || peek(p)? is .TagDirective || peek(p)? is .ReservedDirective {
+            empty_scalar(mut p, start_end)
+        } else {
+            parse_node(mut p, true, false)?
+        }
+    } else {
+        parse_node(mut p, true, false)?
+    }
+    // The document ends at `...`, at the next `---`, or at the end of the stream.
+    let k = peek(p)?
+    match k {
+        .DocumentEnd => {
+            let t = tok(p)
+            emit(mut p, Event { kind: .DocumentEnd, start: t.start, end: t.end, explicit: true })
+            p.i += 1
+            true
+        }
+        .DocumentStart | .StreamEnd => {
+            let m = tok(p).start
+            emit(mut p, Event { kind: .DocumentEnd, start: m, end: m })
+            false
+        }
+        .VersionDirective | .TagDirective | .ReservedDirective => {
+            fail err_here(p, "directives must follow a document end marker")
+        }
+        _ => fail err_here(p, "did not find expected <document start>"),
+    }
+}
+
+priv fn empty_scalar(mut p: Parser, m: Mark) {
+    emit(mut p, Event { kind: .Scalar, start: m, end: m })
+}
+
+priv fn is_kind(p: Parser, k: TokenKind) -> bool {
+    p.i < p.tokens.len() && p.tokens[p.i].kind == k
+}
+
+/// Parses a node. `block` allows block collections; `indentless` allows a sequence whose `-`
+/// is not indented past its mapping key (`key:\n- a`).
+priv fn parse_node(mut p: Parser, block: bool, indentless: bool) fails { SyntaxError } {
+    if p.depth >= MAX_NESTING { fail err_here(p, "exceeded maximum nesting depth") }
+    let k = peek(p)?
+    if k is .Alias {
+        let t = tok(p)
+        emit(mut p, Event { kind: .Alias, start: t.start, end: t.end, token: p.i.to_i64() })
+        p.i += 1
+        return
+    }
+    let start = tok(p).start
+    let anchor: i64 = -1
+    let tag: i64 = -1
+    loop {
+        let k = peek(p)?
+        if k is .Anchor && anchor < 0 {
+            anchor = p.i.to_i64()
+            p.i += 1
+        } else if k is .Tag && tag < 0 {
+            tag = p.i.to_i64()
+            p.i += 1
+        } else {
+            break
+        }
+    }
+    let has_props = anchor >= 0 || tag >= 0
+    let props_end = if p.i > 0 { p.tokens[p.i - 1].end } else { start }
+    let k = peek(p)?
+    p.depth += 1
+    match k {
+        .BlockEntry if indentless => parse_indentless_sequence(mut p, start, anchor, tag)?,
+        .Scalar => {
+            let t = tok(p)
+            emit(mut p, Event { kind: .Scalar, start, end: t.end, anchor, tag, token: p.i.to_i64() })
+            p.i += 1
+        }
+        .FlowSequenceStart => parse_flow_sequence(mut p, start, anchor, tag)?,
+        .FlowMappingStart => parse_flow_mapping(mut p, start, anchor, tag)?,
+        .BlockSequenceStart if block => parse_block_sequence(mut p, start, anchor, tag)?,
+        .BlockMappingStart if block => parse_block_mapping(mut p, start, anchor, tag)?,
+        _ => {
+            if !has_props { fail err_here(p, "did not find expected node content") }
+            emit(mut p, Event { kind: .Scalar, start, end: props_end, anchor, tag })
+        }
+    }
+    p.depth -= 1
+}
+
+priv fn parse_block_sequence(mut p: Parser, start: Mark, anchor: i64, tag: i64) fails { SyntaxError } {
+    emit(mut p, Event { kind: .SequenceStart, start, end: tok(p).end, anchor, tag })
+    p.i += 1
+    loop {
+        let k = peek(p)?
+        match k {
+            .BlockEntry => {
+                let m = tok(p).end
+                p.i += 1
+                if is_kind(p, .BlockEntry) || is_kind(p, .BlockEnd) { empty_scalar(mut p, m) } else { parse_node(mut p, true, false)? }
+            }
+            .BlockEnd => {
+                let t = tok(p)
+                emit(mut p, Event { kind: .SequenceEnd, start: t.start, end: t.end })
+                p.i += 1
+                return
+            }
+            _ => fail err_here(p, "did not find expected '-' indicator"),
+        }
+    }
+}
+
+priv fn parse_indentless_sequence(mut p: Parser, start: Mark, anchor: i64, tag: i64) fails { SyntaxError } {
+    emit(mut p, Event { kind: .SequenceStart, start, end: tok(p).end, anchor, tag })
+    while is_kind(p, .BlockEntry) {
+        let m = tok(p).end
+        p.i += 1
+        if is_kind(p, .BlockEntry) || is_kind(p, .Key) || is_kind(p, .Value) || is_kind(p, .BlockEnd) {
+            empty_scalar(mut p, m)
+        } else {
+            parse_node(mut p, true, false)?
+        }
+    }
+    peek(p)?
+    let m = tok(p).start
+    emit(mut p, Event { kind: .SequenceEnd, start: m, end: m })
+}
+
+priv fn parse_block_mapping(mut p: Parser, start: Mark, anchor: i64, tag: i64) fails { SyntaxError } {
+    emit(mut p, Event { kind: .MappingStart, start, end: tok(p).end, anchor, tag })
+    p.i += 1
+    loop {
+        let k = peek(p)?
+        match k {
+            .Key => {
+                let m = tok(p).end
+                p.i += 1
+                if is_kind(p, .Key) || is_kind(p, .Value) || is_kind(p, .BlockEnd) { empty_scalar(mut p, m) } else { parse_node(mut p, true, true)? }
+                block_mapping_value(mut p)?
+            }
+            .Value => {
+                empty_scalar(mut p, tok(p).start)
+                block_mapping_value(mut p)?
+            }
+            .BlockEnd => {
+                let t = tok(p)
+                emit(mut p, Event { kind: .MappingEnd, start: t.start, end: t.end })
+                p.i += 1
+                return
+            }
+            _ => fail err_here(p, "did not find expected key"),
+        }
+    }
+}
+
+priv fn block_mapping_value(mut p: Parser) fails { SyntaxError } {
+    if !is_kind(p, .Value) {
+        peek(p)?
+        empty_scalar(mut p, tok(p).start)
+        return
+    }
+    let m = tok(p).end
+    p.i += 1
+    if is_kind(p, .Key) || is_kind(p, .Value) || is_kind(p, .BlockEnd) { empty_scalar(mut p, m) } else { parse_node(mut p, true, true)? }
+}
+
+priv fn parse_flow_sequence(mut p: Parser, start: Mark, anchor: i64, tag: i64) fails { SyntaxError } {
+    emit(mut p, Event { kind: .SequenceStart, start, end: tok(p).end, flow: true, anchor, tag })
+    p.i += 1
+    let first = true
+    loop {
+        if peek(p)? is .FlowSequenceEnd { break }
+        if !first {
+            if !is_kind(p, .FlowEntry) { fail err_here(p, "did not find expected ',' or ']'") }
+            p.i += 1
+            if peek(p)? is .FlowSequenceEnd { break }
+        }
+        first = false
+        let k = peek(p)?
+        if k is .FlowEntry { fail err_here(p, "did not find expected node content") }
+        if k is .Key || k is .Value {
+            // A single-pair mapping inside the sequence: `[a: b]`, `[? a]`, `[: b]`.
+            let t = tok(p)
+            emit(mut p, Event { kind: .MappingStart, start: t.start, end: t.start, flow: true })
+            if k is .Key {
+                let m = t.end
+                p.i += 1
+                if is_kind(p, .Value) || is_kind(p, .FlowEntry) || is_kind(p, .FlowSequenceEnd) { empty_scalar(mut p, m) } else { parse_node(mut p, false, false)? }
+            } else {
+                empty_scalar(mut p, t.start)
+            }
+            flow_pair_value(mut p, .FlowSequenceEnd)?
+            let m = tok(p).start
+            emit(mut p, Event { kind: .MappingEnd, start: m, end: m })
+        } else {
+            parse_node(mut p, false, false)?
+        }
+    }
+    let t = tok(p)
+    emit(mut p, Event { kind: .SequenceEnd, start: t.start, end: t.end })
+    p.i += 1
+}
+
+priv fn flow_pair_value(mut p: Parser, closer: TokenKind) fails { SyntaxError } {
+    peek(p)?
+    if !is_kind(p, .Value) {
+        empty_scalar(mut p, tok(p).start)
+        return
+    }
+    let m = tok(p).end
+    p.i += 1
+    if is_kind(p, .FlowEntry) || is_kind(p, closer) { empty_scalar(mut p, m) } else { parse_node(mut p, false, false)? }
+}
+
+priv fn parse_flow_mapping(mut p: Parser, start: Mark, anchor: i64, tag: i64) fails { SyntaxError } {
+    emit(mut p, Event { kind: .MappingStart, start, end: tok(p).end, flow: true, anchor, tag })
+    p.i += 1
+    let first = true
+    loop {
+        if peek(p)? is .FlowMappingEnd { break }
+        if !first {
+            if !is_kind(p, .FlowEntry) { fail err_here(p, "did not find expected ',' or '}'") }
+            p.i += 1
+            if peek(p)? is .FlowMappingEnd { break }
+        }
+        first = false
+        let k = peek(p)?
+        if k is .FlowEntry { fail err_here(p, "did not find expected node content") }
+        if k is .Key {
+            let m = tok(p).end
+            p.i += 1
+            if is_kind(p, .Value) || is_kind(p, .FlowEntry) || is_kind(p, .FlowMappingEnd) { empty_scalar(mut p, m) } else { parse_node(mut p, false, false)? }
+            flow_pair_value(mut p, .FlowMappingEnd)?
+        } else if k is .Value {
+            empty_scalar(mut p, tok(p).start)
+            flow_pair_value(mut p, .FlowMappingEnd)?
+        } else {
+            // A key with no `:`: its value is empty.
+            parse_node(mut p, false, false)?
+            empty_scalar(mut p, tok(p).start)
+        }
+    }
+    let t = tok(p)
+    emit(mut p, Event { kind: .MappingEnd, start: t.start, end: t.end })
+    p.i += 1
+}

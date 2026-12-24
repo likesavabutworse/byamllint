@@ -36,7 +36,11 @@ problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does no
    PY=$(head -1 "$(command -v yamllint)" | cut -c3-)
    $PY -I tools/parity/gen_line_cases.py /tmp/cases 3000 1
    tools/parity/compare.sh ./byamllint '<config>' /tmp/cases/*.yaml   # prints nothing
-3. When a test expectation is in doubt, run yamllint on the input. Where the spec doesn't
+3. The parser must pass the whole yaml-test-suite (a `data-*` branch checkout of
+   github.com/yaml/yaml-test-suite):
+   blood build byamllint.events.main -o /tmp/yts-events
+   tools/yts/run.sh /tmp/yts-events <suite data dir>   # ends with "failed 0"
+4. When a test expectation is in doubt, run yamllint on the input. Where the spec doesn't
    decide, yamllint's output is the answer.
 
 
@@ -61,8 +65,14 @@ problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does no
 | `cval.blood` | config values loaded from YAML |
 | `rules.blood` | option schema of all 23 yamllint rules |
 | `config.blood` | load, `extends`, merge, validate, ignore patterns |
+| `scanner.blood` | YAML 1.2.2 scanner: libyaml-style tokens with positions, comments |
+| `scalar.blood` | scalar values from token spans (folding, escapes, chomping) |
+| `parser.blood` | events from tokens, syntax errors |
+| `directives.blood` | `# yamllint disable` / `enable` / `disable-line` |
 | `line_rules.blood` | the five line rules |
 | `linter.blood` | runs the rules over a buffer |
 | `format.blood` | output formats |
 | `main.blood` | CLI, file walk, config discovery |
+| `events_main.blood` | `byamllint.events.main`: prints events in yaml-test-suite format |
 | `tools/parity/` | random-input comparison with yamllint |
+| `tools/yts/` | runs the parser against the yaml-test-suite |

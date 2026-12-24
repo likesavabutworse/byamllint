@@ -1,0 +1,193 @@
+/// A second program, `byamllint.events.main`, that prints the parser's events for stdin in
+/// the yaml-test-suite's `test.event` format. It exists to check the parser against the
+/// suite (tools/yts/run.sh); it is not part of the linter.
+namespace byamllint.events
+
+/// A `%TAG` handle and its prefix.
+priv struct TagHandle {
+    handle: str
+    prefix: str
+}
+
+priv fn text_of(src: [u8], a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if b > a { out.push_bytes(src[a..b]) }
+    out.into_str_lossy()
+}
+
+/// The handles of a document: the defaults, then its `%TAG` directives.
+priv fn doc_handles(src: [u8], parsed: byamllint.Parsed, e: byamllint.Event) -> Vec<TagHandle> {
+    let hs: Vec<TagHandle> = [
+        TagHandle { handle: "!", prefix: "!" },
+        TagHandle { handle: "!!", prefix: "tag:yaml.org,2002:" },
+    ]
+    for k in e.directives..(e.directives + e.directive_count) {
+        let t = parsed.tokens[k]
+        if !(t.kind is .TagDirective) { continue }
+        // `%TAG handle prefix`
+        let words: Vec<str> = []
+        let i = t.start.offset + 4
+        while i < t.end.offset {
+            while i < t.end.offset && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+            let a = i
+            while i < t.end.offset && src[i] != ' ' && src[i] != '\t' { i += 1 }
+            if i > a { words.push(text_of(src, a, i)) }
+        }
+        if words.len() == 2 { hs.push(TagHandle { handle: words[0].clone(), prefix: words[1].clone() }) }
+    }
+    hs
+}
+
+/// Decodes `%XX` escapes in `src[a..b]`, a tag suffix.
+priv fn percent_decode(src: [u8], a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = a
+    while i < b {
+        if src[i] == '%' && i + 2 < b {
+            let h = hex_val(src[i + 1])
+            let l = hex_val(src[i + 2])
+            if h < 16 && l < 16 {
+                out.push_byte((h * 16 + l).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(src[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+    else { 99 }
+}
+
+/// The full tag a tag token names, or the error for an undefined handle.
+priv fn resolve_tag(src: [u8], t: byamllint.Token, handles: [TagHandle]) -> str fails { byamllint.SyntaxError } {
+    let a = t.start.offset
+    let b = t.end.offset
+    if b - a >= 2 && src[a + 1] == '<' { return text_of(src, a + 2, b - 1) }
+    if b - a == 1 { return "!" }
+    // The handle: `!`, `!!`, or `!name!`.
+    let j = a + 1
+    while j < b && src[j] != '!' { j += 1 }
+    let handle_end = if j < b { j + 1 } else { a + 1 }
+    let handle = text_of(src, a, handle_end)
+    // A document's `%TAG` overrides the default for the same handle: search from the end.
+    let k = handles.len()
+    while k > 0 {
+        k -= 1
+        if handles[k].handle == handle { return "${handles[k].prefix}${percent_decode(src, handle_end, b)}" }
+    }
+    fail byamllint.SyntaxError { mark: t.start, msg: "found undefined tag handle" }
+}
+
+priv fn escape_value(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            0x08 => out.push_str("\\b"),
+            0 => out.push_str("\\0"),
+            _ => out.push_byte(c),
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn props(src: [u8], parsed: byamllint.Parsed, e: byamllint.Event, handles: [TagHandle]) -> str fails { byamllint.SyntaxError } {
+    let out = ""
+    if e.anchor >= 0 {
+        let t = parsed.tokens[e.anchor.to_u64()]
+        out = "$out &${text_of(src, t.start.offset + 1, t.end.offset)}"
+    }
+    if e.tag >= 0 {
+        let tag = resolve_tag(src, parsed.tokens[e.tag.to_u64()], handles)?
+        out = "$out <$tag>"
+    }
+    out
+}
+
+/// The events of `src` in test.event format, or the first error.
+pub fn event_lines(src: [u8]) -> str fails { byamllint.SyntaxError } {
+    let parsed = byamllint.parse(src)
+    let out = std.bytes.Bytes.new()
+    let handles: Vec<TagHandle> = []
+    for e in parsed.events {
+        match e.kind {
+            .StreamStart => out.push_str("+STR\n"),
+            .StreamEnd => out.push_str("-STR\n"),
+            .DocumentStart => {
+                handles = doc_handles(src, parsed, e)
+                out.push_str(if e.explicit { "+DOC ---\n" } else { "+DOC\n" })
+            }
+            .DocumentEnd => out.push_str(if e.explicit { "-DOC ...\n" } else { "-DOC\n" }),
+            .SequenceStart => {
+                let pr = props(src, parsed, e, handles)?
+                out.push_str(if e.flow { "+SEQ []$pr\n" } else { "+SEQ$pr\n" })
+            }
+            .SequenceEnd => out.push_str("-SEQ\n"),
+            .MappingStart => {
+                let pr = props(src, parsed, e, handles)?
+                out.push_str(if e.flow { "+MAP {}$pr\n" } else { "+MAP$pr\n" })
+            }
+            .MappingEnd => out.push_str("-MAP\n"),
+            .Alias => {
+                let t = parsed.tokens[e.token.to_u64()]
+                out.push_str("=ALI *${text_of(src, t.start.offset + 1, t.end.offset)}\n")
+            }
+            .Scalar => {
+                let pr = props(src, parsed, e, handles)?
+                if e.token < 0 {
+                    out.push_str("=VAL$pr :\n")
+                } else {
+                    let t = parsed.tokens[e.token.to_u64()]
+                    let indicator: str = match t.style {
+                        .Plain => ":",
+                        .Single => "'",
+                        .Double => "\"",
+                        .Literal => "|",
+                        .Folded => ">",
+                    }
+                    out.push_str("=VAL$pr $indicator${escape_value(byamllint.scalar_text(src, t))}\n")
+                }
+            }
+        }
+    }
+    if parsed.error is .Some(err) { fail err.clone() }
+    out.into_str_lossy()
+}
+
+/// Prints stdin's events; a syntax error goes to stderr as `ERROR line:col message`.
+priv fn print_events() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let r = try event_lines(raw.view_of())
+    match r {
+        .Ok(text) => {
+            std.sys.Stdio.write_out(text)?
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.write_err_bytes("ERROR ${e.mark.line + 1}:${e.mark.col + 1} ${e.msg}\n")?
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        print_events()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("events: $e")
+            2
+        }
+    }
+}

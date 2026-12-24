@@ -1,0 +1,828 @@
+/// A YAML 1.2.2 scanner producing libyaml's token stream (the tokens yamllint's rules read),
+/// with every token's source span and every comment kept. It follows the spec where libyaml
+/// and PyYAML do not; the yaml-test-suite is the reference.
+namespace byamllint
+
+/// A position in the source: byte offset, 0-based line, and 0-based column in characters.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub offset: u64
+    pub line: u64
+    pub col: u64
+}
+
+/// The kinds of token libyaml's scanner produces.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    StreamStart
+    StreamEnd
+    VersionDirective
+    TagDirective
+    ReservedDirective
+    DocumentStart
+    DocumentEnd
+    BlockSequenceStart
+    BlockMappingStart
+    BlockEnd
+    FlowSequenceStart
+    FlowSequenceEnd
+    FlowMappingStart
+    FlowMappingEnd
+    BlockEntry
+    FlowEntry
+    Key
+    Value
+    Alias
+    Anchor
+    Tag
+    Scalar
+}
+
+/// How a scalar is written.
+@derive(Copy, Eq, Show)
+pub enum ScalarStyle {
+    Plain
+    Single
+    Double
+    Literal
+    Folded
+}
+
+/// One token: its kind, where it starts and ends, and for scalars its style. A scalar's
+/// value is decoded from its span on demand (`scalar_text`).
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub start: Mark
+    pub end: Mark
+    pub style: ScalarStyle = .Plain
+    /// For a block scalar, the column its content is indented to; -1 otherwise.
+    pub indent: i64 = -1
+}
+
+/// A comment: from its `#` to the end of its line (the line break excluded).
+@derive(Copy, Eq, Show)
+pub struct Comment {
+    pub start: Mark
+    pub end: u64
+}
+
+/// The first syntax error, where it was found.
+@derive(Eq, Show)
+pub struct SyntaxError {
+    pub mark: Mark
+    pub msg: str
+}
+
+/// What scanning a buffer produced: the tokens and comments up to the first error, and the
+/// error if there was one.
+pub struct Scanned {
+    pub tokens: Vec<Token>
+    pub comments: Vec<Comment>
+    pub error: Option<SyntaxError>
+}
+
+/// A place a simple (implicit) key could start, one per flow level.
+@derive(Copy)
+priv struct SimpleKey {
+    possible: bool = false
+    required: bool = false
+    token_index: u64 = 0
+    mark: Mark = Mark { offset: 0, line: 0, col: 0 }
+}
+
+/// Scanner state. The source is passed alongside, never stored.
+priv struct Scanner {
+    pos: u64 = 0
+    line: u64 = 0
+    col: u64 = 0
+    tokens: Vec<Token> = []
+    comments: Vec<Comment> = []
+    indent: i64 = -1
+    indents: Vec<i64> = []
+    flow_level: u64 = 0
+    simple_key_allowed: bool = false
+    simple_keys: Vec<SimpleKey> = []
+    started: bool = false
+    done: bool = false
+    /// The offset just after a JSON-like node (a quoted scalar or flow collection) in flow
+    /// context, where a `:` may follow without a space (`{"a":1}`).
+    adjacent_value_at: u64 = std.u64.MAX
+    /// For each open flow collection, whether it is a mapping (where implicit keys may span
+    /// lines, YAML 1.2.2 §7.4.1) rather than a sequence.
+    flow_mappings: Vec<bool> = []
+    /// The line whose indentation contains a tab, if the current line is one.
+    tab_line: u64 = std.u64.MAX
+}
+
+/// Implicit keys may not be longer than this many characters (YAML 1.2.2 §7.4.2).
+priv const MAX_SIMPLE_KEY: u64 = 1024
+
+priv fn fail_at(s: Scanner, msg: str) -> SyntaxError {
+    SyntaxError { mark: here(s), msg: msg.clone() }
+}
+
+priv fn here(s: Scanner) -> Mark {
+    Mark { offset: s.pos, line: s.line, col: s.col }
+}
+
+/// The byte at `i`, or 0 past the end.
+priv fn byte_at(src: [u8], i: u64) -> u8 {
+    if i < src.len() { src[i] } else { 0 }
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+priv fn is_break(c: u8) -> bool { c == '\n' || c == '\r' }
+
+/// A blank, a line break, or the end of the input (a 0 byte here is the end: `byte_at` returns 0
+/// there, and a NUL inside the text is not printable YAML anyway).
+priv fn is_blankz(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0 }
+
+priv fn is_flow_indicator(c: u8) -> bool {
+    c == ',' || c == '[' || c == ']' || c == '{' || c == '}'
+}
+
+/// How many bytes the UTF-8 character starting with byte `c` takes.
+priv fn utf8_width(c: u8) -> u64 {
+    if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 }
+}
+
+/// Steps over one character that is not a line break.
+priv fn skip(src: [u8], mut s: Scanner) {
+    s.pos += utf8_width(byte_at(src, s.pos))
+    if s.pos > src.len() { s.pos = src.len() }
+    s.col += 1
+}
+
+/// Steps over one line break (`\r\n`, `\r` or `\n`).
+priv fn skip_break(src: [u8], mut s: Scanner) {
+    if byte_at(src, s.pos) == '\r' && byte_at(src, s.pos + 1) == '\n' { s.pos += 2 } else { s.pos += 1 }
+    s.line += 1
+    s.col = 0
+}
+
+/// Whether a `---` or `...` marker starts at the scanner's position (column 0, followed by a
+/// blank, a break or the end).
+priv fn at_document_marker(src: [u8], s: Scanner) -> bool {
+    if s.col != 0 { return false }
+    let c = byte_at(src, s.pos)
+    if c != '-' && c != '.' { return false }
+    byte_at(src, s.pos + 1) == c && byte_at(src, s.pos + 2) == c && is_blankz(byte_at(src, s.pos + 3))
+}
+
+/// Whether only blanks follow byte `p` up to the end of its line.
+priv fn blank_to_eol(src: [u8], p: u64) -> bool {
+    let j = p
+    while is_blank(byte_at(src, j)) { j += 1 }
+    is_break(byte_at(src, j)) || j >= src.len()
+}
+
+/// Whether a `---` or `...` marker starts at byte `p`, which begins a line.
+priv fn is_document_marker_at(src: [u8], p: u64) -> bool {
+    let c = byte_at(src, p)
+    (c == '-' || c == '.') && byte_at(src, p + 1) == c && byte_at(src, p + 2) == c && is_blankz(byte_at(src, p + 3))
+}
+
+/// Scans `src` (decoded UTF-8 text) into tokens and comments, stopping at the first error.
+pub fn scan(src: [u8]) -> Scanned {
+    let s = Scanner {}
+    let error: Option<SyntaxError> = .None
+    while !s.done {
+        let step = try fetch_next_token(src, mut s)
+        if step is .Err(e) {
+            error = .Some(e)
+            break
+        }
+    }
+    Scanned { tokens: s.tokens, comments: s.comments, error }
+}
+
+priv fn push(mut s: Scanner, kind: TokenKind, start: Mark, end: Mark) {
+    s.tokens.push(Token { kind, start, end })
+}
+
+priv fn fetch_next_token(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    if !s.started {
+        s.started = true
+        s.simple_key_allowed = true
+        s.simple_keys.push(SimpleKey {})
+        let m = here(s)
+        push(mut s, .StreamStart, m, m)
+        return
+    }
+    scan_to_next_token(src, mut s)?
+    stale_simple_keys(mut s)?
+    unroll_indent(mut s, s.col.to_i64())
+
+    if s.pos >= src.len() { return fetch_stream_end(mut s)? }
+    if s.flow_level > 0 && s.col.to_i64() <= s.indent && s.tokens.len() > 0
+        && s.tokens[s.tokens.len() - 1].end.line < s.line && !at_document_marker(src, s) {
+        fail fail_at(s, "found a flow collection line that is not indented enough")
+    }
+    let c = byte_at(src, s.pos)
+    let next = byte_at(src, s.pos + 1)
+
+    if s.col == 0 && c == '%' { return fetch_directive(src, mut s)? }
+    if at_document_marker(src, s) {
+        return if c == '-' { fetch_document_indicator(src, mut s, .DocumentStart)? }
+            else { fetch_document_indicator(src, mut s, .DocumentEnd)? }
+    }
+    match c {
+        '[' => fetch_flow_collection_start(src, mut s, .FlowSequenceStart)?,
+        '{' => fetch_flow_collection_start(src, mut s, .FlowMappingStart)?,
+        ']' => fetch_flow_collection_end(src, mut s, .FlowSequenceEnd)?,
+        '}' => fetch_flow_collection_end(src, mut s, .FlowMappingEnd)?,
+        ',' => fetch_flow_entry(src, mut s)?,
+        '-' if is_blankz(next) => fetch_block_entry(src, mut s)?,
+        '?' if is_blankz(next) || (s.flow_level > 0 && is_flow_indicator(next)) => fetch_key(src, mut s)?,
+        ':' if is_value_indicator(src, s) => fetch_value(src, mut s)?,
+        '*' => fetch_anchor(src, mut s, .Alias)?,
+        '&' => fetch_anchor(src, mut s, .Anchor)?,
+        '!' => fetch_tag(src, mut s)?,
+        '|' | '>' if s.flow_level == 0 => fetch_block_scalar(src, mut s)?,
+        '\'' => fetch_flow_scalar(src, mut s, .Single)?,
+        '"' => fetch_flow_scalar(src, mut s, .Double)?,
+        _ => {
+            if can_start_plain(src, s) {
+                fetch_plain_scalar(src, mut s)?
+            } else {
+                fail fail_at(s, "found character that cannot start any token")
+            }
+        }
+    }
+}
+
+/// Whether the `:` at the scanner's position is a mapping value indicator.
+priv fn is_value_indicator(src: [u8], s: Scanner) -> bool {
+    let next = byte_at(src, s.pos + 1)
+    if is_blankz(next) { return true }
+    if s.flow_level == 0 { return false }
+    if is_flow_indicator(next) || s.pos == s.adjacent_value_at { return true }
+    // After a JSON-like key (a quoted scalar or a flow collection) in a flow mapping, the `:`
+    // may follow on a later line (YAML 1.2.2 `c-ns-flow-map-json-key-entry`).
+    if !s.flow_mappings[s.flow_mappings.len() - 1] || s.tokens.len() == 0 { return false }
+    let last = s.tokens[s.tokens.len() - 1]
+    match last.kind {
+        .FlowSequenceEnd | .FlowMappingEnd => true,
+        .Scalar => !(last.style is .Plain),
+        _ => false,
+    }
+}
+
+/// Whether a plain scalar may start here (YAML 1.2.2 `ns-plain-first`).
+priv fn can_start_plain(src: [u8], s: Scanner) -> bool {
+    let c = byte_at(src, s.pos)
+    let next = byte_at(src, s.pos + 1)
+    if is_blankz(c) { return false }
+    match c {
+        '-' | '?' | ':' => !is_blankz(next) && !(s.flow_level > 0 && is_flow_indicator(next)),
+        ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' => false,
+        _ => true,
+    }
+}
+
+/// Skips spaces, comments and line breaks up to the next token, recording comments.
+priv fn scan_to_next_token(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    loop {
+        let c = byte_at(src, s.pos)
+        if c == ' ' {
+            skip(src, mut s)
+            continue
+        }
+        // A tab separates tokens like a space, but indentation is spaces only (YAML 1.2.2
+        // §6.1): at the start of a line the spaces before the tab must indent the content
+        // enough, and in block context no block collection may start after the tab on its
+        // line (`-\t- a`, `?\tkey: v`).
+        if c == '\t' {
+            let line_start = s.pos - s.col
+            let spaces: u64 = 0
+            while line_start + spaces < s.pos && byte_at(src, line_start + spaces) == ' ' { spaces += 1 }
+            let at_indentation = line_start + spaces == s.pos
+            let node_start = s.flow_level == 0 && s.simple_key_allowed
+            while is_blank(byte_at(src, s.pos)) { skip(src, mut s) }
+            let after = byte_at(src, s.pos)
+            if !(after == '#' || is_break(after) || s.pos >= src.len()) {
+                if at_indentation && spaces.to_i64() <= s.indent {
+                    fail fail_at(s, "found a tab character where an indentation space is expected")
+                }
+                if node_start { s.tab_line = s.line }
+            }
+            continue
+        }
+        if c == '#' {
+            if s.pos > 0 && !is_blankz(byte_at(src, s.pos - 1)) {
+                fail fail_at(s, "comments must be separated from other tokens by white space characters")
+            }
+            let start = here(s)
+            while !is_break(byte_at(src, s.pos)) && s.pos < src.len() { skip(src, mut s) }
+            s.comments.push(Comment { start, end: s.pos })
+            continue
+        }
+        if is_break(c) {
+            skip_break(src, mut s)
+            if s.flow_level == 0 { s.simple_key_allowed = true }
+            continue
+        }
+        return
+    }
+}
+
+/// Drops simple keys that can no longer be keys: those on an earlier line or too far back.
+priv fn stale_simple_keys(mut s: Scanner) fails { SyntaxError } {
+    let line = s.line
+    let col = s.col
+    let level: u64 = 0
+    for k in mut s.simple_keys {
+        let in_flow_mapping = level > 0 && s.flow_mappings[level - 1]
+        level += 1
+        if in_flow_mapping { continue }
+        if k.possible && (k.mark.line < line || col > k.mark.col + MAX_SIMPLE_KEY) {
+            if k.required {
+                fail SyntaxError { mark: k.mark, msg: "could not find expected ':'" }
+            }
+            k.possible = false
+        }
+    }
+}
+
+/// Records that a simple key may start at the scanner's position.
+priv fn save_simple_key(mut s: Scanner) fails { SyntaxError } {
+    let required = s.flow_level == 0 && s.indent == s.col.to_i64()
+    if !s.simple_key_allowed { return }
+    remove_simple_key(mut s)?
+    let i = s.simple_keys.len() - 1
+    s.simple_keys[i] = SimpleKey { possible: true, required, token_index: s.tokens.len(), mark: here(s) }
+}
+
+priv fn remove_simple_key(mut s: Scanner) fails { SyntaxError } {
+    let i = s.simple_keys.len() - 1
+    let k = s.simple_keys[i]
+    if k.possible && k.required {
+        fail SyntaxError { mark: k.mark, msg: "could not find expected ':'" }
+    }
+    s.simple_keys[i].possible = false
+}
+
+/// Opens a block collection when `col` is deeper than the current indentation, inserting its
+/// start token at `at_index` (or appending when `at_index` is past the end).
+priv fn roll_indent(mut s: Scanner, col: i64, at_index: u64, kind: TokenKind, mark: Mark) {
+    if s.flow_level > 0 { return }
+    if s.indent < col {
+        s.indents.push(s.indent)
+        s.indent = col
+        let t = Token { kind, start: mark, end: mark }
+        insert_token(mut s.tokens, at_index, t)
+    }
+}
+
+/// Inserts `t` before index `i`, or appends it when `i` is past the end.
+priv fn insert_token(mut tokens: Vec<Token>, i: u64, t: Token) {
+    if i >= tokens.len() {
+        tokens.push(t)
+        return
+    }
+    tokens.insert(i, t) catch { NotFound { .. } => tokens.push(t) }
+}
+
+/// Closes block collections deeper than `col`.
+priv fn unroll_indent(mut s: Scanner, col: i64) {
+    if s.flow_level > 0 { return }
+    while s.indent > col {
+        let m = here(s)
+        push(mut s, .BlockEnd, m, m)
+        s.indent = s.indents.pop() ?? -1
+    }
+}
+
+priv fn fetch_stream_end(mut s: Scanner) fails { SyntaxError } {
+    unroll_indent(mut s, -1)
+    remove_simple_key(mut s)?
+    s.simple_key_allowed = false
+    let m = here(s)
+    push(mut s, .StreamEnd, m, m)
+    s.done = true
+}
+
+priv fn fetch_document_indicator(src: [u8], mut s: Scanner, kind: TokenKind) fails { SyntaxError } {
+    unroll_indent(mut s, -1)
+    remove_simple_key(mut s)?
+    s.simple_key_allowed = false
+    let start = here(s)
+    for _ in 0..3 { skip(src, mut s) }
+    push(mut s, kind, start, here(s))
+    if kind is .DocumentEnd {
+        // Only a comment may follow `...` on its line.
+        let j = s.pos
+        while is_blank(byte_at(src, j)) { j += 1 }
+        let c = byte_at(src, j)
+        if !(is_break(c) || c == 0 || (c == '#' && j > s.pos)) {
+            while s.pos < j { skip(src, mut s) }
+            fail fail_at(s, "found unexpected content after document end marker")
+        }
+    }
+}
+
+priv fn fetch_directive(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    unroll_indent(mut s, -1)
+    remove_simple_key(mut s)?
+    s.simple_key_allowed = false
+    let start = here(s)
+    skip(src, mut s)
+    let name_start = s.pos
+    while !is_blankz(byte_at(src, s.pos)) { skip(src, mut s) }
+    if s.pos == name_start { fail fail_at(s, "could not find expected directive name") }
+    let name: [u8] = src[name_start..s.pos]
+    let kind: TokenKind = if name.eq(b"YAML") { .VersionDirective } else if name.eq(b"TAG") { .TagDirective } else { .ReservedDirective }
+    match kind {
+        .VersionDirective => {
+            skip_blanks_required(src, mut s, "did not find expected version number")?
+            let digits: u64 = 0
+            let dots: u64 = 0
+            while !is_blankz(byte_at(src, s.pos)) {
+                let c = byte_at(src, s.pos)
+                if c == '.' { dots += 1 } else if c >= '0' && c <= '9' { digits += 1 } else {
+                    fail fail_at(s, "found a character that is not a digit or '.' in the version number")
+                }
+                skip(src, mut s)
+            }
+            if dots != 1 || digits < 2 { fail fail_at(s, "found a malformed version number") }
+        }
+        .TagDirective => {
+            skip_blanks_required(src, mut s, "did not find expected tag handle")?
+            if byte_at(src, s.pos) != '!' { fail fail_at(s, "did not find expected '!'") }
+            while !is_blankz(byte_at(src, s.pos)) { skip(src, mut s) }
+            skip_blanks_required(src, mut s, "did not find expected tag prefix")?
+            while !is_blankz(byte_at(src, s.pos)) { skip(src, mut s) }
+        }
+        _ => {
+            // A reserved directive's parameters are ignored.
+            while !is_break(byte_at(src, s.pos)) && s.pos < src.len() {
+                if byte_at(src, s.pos) == '#' && is_blank(byte_at(src, s.pos - 1)) { break }
+                skip(src, mut s)
+            }
+        }
+    }
+    let end = here(s)
+    while is_blank(byte_at(src, s.pos)) { skip(src, mut s) }
+    let c = byte_at(src, s.pos)
+    if !(is_break(c) || s.pos >= src.len() || (c == '#' && is_blank(byte_at(src, s.pos - 1)))) {
+        fail fail_at(s, "did not find expected comment or line break")
+    }
+    push(mut s, kind, start, end)
+}
+
+priv fn skip_blanks_required(src: [u8], mut s: Scanner, msg: str) fails { SyntaxError } {
+    if !is_blank(byte_at(src, s.pos)) { fail fail_at(s, msg) }
+    while is_blank(byte_at(src, s.pos)) { skip(src, mut s) }
+    if is_blankz(byte_at(src, s.pos)) { fail fail_at(s, msg) }
+}
+
+priv fn fetch_flow_collection_start(src: [u8], mut s: Scanner, kind: TokenKind) fails { SyntaxError } {
+    save_simple_key(mut s)?
+    s.flow_level += 1
+    s.flow_mappings.push(kind is .FlowMappingStart)
+    s.simple_keys.push(SimpleKey {})
+    s.simple_key_allowed = true
+    let start = here(s)
+    skip(src, mut s)
+    push(mut s, kind, start, here(s))
+}
+
+priv fn fetch_flow_collection_end(src: [u8], mut s: Scanner, kind: TokenKind) fails { SyntaxError } {
+    remove_simple_key(mut s)?
+    if s.flow_level > 0 {
+        s.flow_level -= 1
+        s.flow_mappings.truncate(s.flow_mappings.len() - 1)
+        s.simple_keys.truncate(s.simple_keys.len() - 1)
+    }
+    s.simple_key_allowed = false
+    let start = here(s)
+    skip(src, mut s)
+    push(mut s, kind, start, here(s))
+    s.adjacent_value_at = s.pos
+}
+
+priv fn fetch_flow_entry(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    remove_simple_key(mut s)?
+    s.simple_key_allowed = true
+    let start = here(s)
+    skip(src, mut s)
+    push(mut s, .FlowEntry, start, here(s))
+}
+
+priv fn fetch_block_entry(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    if s.flow_level == 0 {
+        if !s.simple_key_allowed { fail fail_at(s, "block sequence entries are not allowed here") }
+        if s.tab_line == s.line { fail fail_at(s, "found a tab character where an indentation space is expected") }
+        roll_indent(mut s, s.col.to_i64(), std.u64.MAX, .BlockSequenceStart, here(s))
+    }
+    remove_simple_key(mut s)?
+    s.simple_key_allowed = true
+    let start = here(s)
+    skip(src, mut s)
+    push(mut s, .BlockEntry, start, here(s))
+}
+
+priv fn fetch_key(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    if s.flow_level == 0 {
+        if !s.simple_key_allowed { fail fail_at(s, "mapping keys are not allowed here") }
+        if s.tab_line == s.line { fail fail_at(s, "found a tab character where an indentation space is expected") }
+        roll_indent(mut s, s.col.to_i64(), std.u64.MAX, .BlockMappingStart, here(s))
+    }
+    remove_simple_key(mut s)?
+    s.simple_key_allowed = s.flow_level == 0
+    let start = here(s)
+    skip(src, mut s)
+    push(mut s, .Key, start, here(s))
+}
+
+priv fn fetch_value(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    let i = s.simple_keys.len() - 1
+    let k = s.simple_keys[i]
+    if k.possible && s.flow_level == 0 && s.tab_line == k.mark.line {
+        fail SyntaxError { mark: k.mark, msg: "found a tab character where an indentation space is expected" }
+    }
+    if k.possible {
+        // The simple key turns out to be a key: insert KEY before it, and open a block
+        // mapping there if it is deeper than the current indentation.
+        insert_token(mut s.tokens, k.token_index, Token { kind: .Key, start: k.mark, end: k.mark })
+        roll_indent(mut s, k.mark.col.to_i64(), k.token_index, .BlockMappingStart, k.mark)
+        s.simple_keys[i].possible = false
+        s.simple_key_allowed = false
+    } else {
+        if s.flow_level == 0 {
+            if !s.simple_key_allowed { fail fail_at(s, "mapping values are not allowed here") }
+            roll_indent(mut s, s.col.to_i64(), std.u64.MAX, .BlockMappingStart, here(s))
+        }
+        s.simple_key_allowed = s.flow_level == 0
+    }
+    let start = here(s)
+    skip(src, mut s)
+    push(mut s, .Value, start, here(s))
+}
+
+priv fn fetch_anchor(src: [u8], mut s: Scanner, kind: TokenKind) fails { SyntaxError } {
+    save_simple_key(mut s)?
+    s.simple_key_allowed = false
+    let start = here(s)
+    skip(src, mut s)
+    let name_start = s.pos
+    while !is_blankz(byte_at(src, s.pos)) && !is_flow_indicator(byte_at(src, s.pos)) { skip(src, mut s) }
+    if s.pos == name_start {
+        fail fail_at(s, if kind is .Alias { "did not find expected alias name" } else { "did not find expected anchor name" })
+    }
+    push(mut s, kind, start, here(s))
+}
+
+priv fn fetch_tag(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    save_simple_key(mut s)?
+    s.simple_key_allowed = false
+    let start = here(s)
+    skip(src, mut s)
+    if byte_at(src, s.pos) == '<' {
+        // A verbatim tag `!<uri>`.
+        skip(src, mut s)
+        let uri_start = s.pos
+        while byte_at(src, s.pos) != '>' {
+            if is_blankz(byte_at(src, s.pos)) { fail fail_at(s, "did not find the expected '>'") }
+            skip(src, mut s)
+        }
+        if s.pos == uri_start { fail fail_at(s, "did not find expected tag URI") }
+        skip(src, mut s)
+    } else {
+        while !is_blankz(byte_at(src, s.pos)) && !is_flow_indicator(byte_at(src, s.pos)) { skip(src, mut s) }
+    }
+    let c = byte_at(src, s.pos)
+    if !(is_blankz(c) || (s.flow_level > 0 && c == ',')) {
+        fail fail_at(s, "did not find expected whitespace or line break")
+    }
+    push(mut s, .Tag, start, here(s))
+}
+
+priv fn fetch_flow_scalar(src: [u8], mut s: Scanner, style: ScalarStyle) fails { SyntaxError } {
+    save_simple_key(mut s)?
+    s.simple_key_allowed = false
+    let start = here(s)
+    let quote = byte_at(src, s.pos)
+    skip(src, mut s)
+    loop {
+        if at_document_marker(src, s) { fail fail_at(s, "found unexpected document indicator") }
+        if s.pos >= src.len() { fail fail_at(s, "found unexpected end of stream") }
+        let c = byte_at(src, s.pos)
+        if is_break(c) {
+            skip_break(src, mut s)
+            // Continuation lines must be indented past the enclosing block collection.
+            while byte_at(src, s.pos) == ' ' || byte_at(src, s.pos) == '\t' {
+                if byte_at(src, s.pos) == '\t' && s.col.to_i64() <= s.indent { break }
+                skip(src, mut s)
+            }
+            let n = byte_at(src, s.pos)
+            if !is_break(n) && n != 0 && s.col.to_i64() <= s.indent && !at_document_marker(src, s) {
+                fail fail_at(s, "found a quoted scalar continuation line that is not indented enough")
+            }
+            continue
+        }
+        if quote == '\'' {
+            if c == '\'' {
+                if byte_at(src, s.pos + 1) == '\'' {
+                    skip(src, mut s)
+                    skip(src, mut s)
+                    continue
+                }
+                skip(src, mut s)
+                break
+            }
+        } else {
+            if c == '\\' {
+                let e = byte_at(src, s.pos + 1)
+                if is_break(e) {
+                    skip(src, mut s)
+                    continue
+                }
+                check_escape(src, mut s)?
+                continue
+            }
+            if c == '"' {
+                skip(src, mut s)
+                break
+            }
+        }
+        skip(src, mut s)
+    }
+    let t = Token { kind: .Scalar, start, end: here(s), style }
+    s.tokens.push(t)
+    if s.flow_level > 0 { s.adjacent_value_at = s.pos }
+    // A key or a separator may follow; anything else on the line is an error found by the
+    // next token, except a comment glued to the quote, which `scan_to_next_token` reports.
+}
+
+/// Steps over a backslash escape in a double-quoted scalar, checking it is one YAML defines.
+priv fn check_escape(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    let e = byte_at(src, s.pos + 1)
+    let hex: u64 = match e {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        '0' | 'a' | 'b' | 't' | '\t' | 'n' | 'v' | 'f' | 'r' | 'e' | ' ' | '"' | '/' | '\\' | 'N' | '_' | 'L' | 'P' => 0,
+        _ => {
+            skip(src, mut s)
+            fail fail_at(s, "found unknown escape character")
+        }
+    }
+    skip(src, mut s)
+    skip(src, mut s)
+    for _ in 0..hex {
+        let h = byte_at(src, s.pos)
+        let ok = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')
+        if !ok { fail fail_at(s, "did not find expected hexdecimal number") }
+        skip(src, mut s)
+    }
+}
+
+priv fn fetch_plain_scalar(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    save_simple_key(mut s)?
+    s.simple_key_allowed = false
+    let start = here(s)
+    let end = start
+    let indent = s.indent + 1
+    let leading_breaks = false
+    loop {
+        if at_document_marker(src, s) { break }
+        if byte_at(src, s.pos) == '#' { break }
+        while !is_blankz(byte_at(src, s.pos)) {
+            let c = byte_at(src, s.pos)
+            if c == ':' {
+                let n = byte_at(src, s.pos + 1)
+                if is_blankz(n) || (s.flow_level > 0 && is_flow_indicator(n)) { break }
+            }
+            if s.flow_level > 0 && is_flow_indicator(c) { break }
+            skip(src, mut s)
+            end = here(s)
+        }
+        let c = byte_at(src, s.pos)
+        if !(is_blank(c) || is_break(c)) { break }
+        // Whitespace, then maybe more of the scalar on this or a following line.
+        let saw_break = false
+        while is_blank(byte_at(src, s.pos)) || is_break(byte_at(src, s.pos)) {
+            if is_break(byte_at(src, s.pos)) {
+                skip_break(src, mut s)
+                saw_break = true
+            } else {
+                if saw_break && byte_at(src, s.pos) == '\t' && s.col.to_i64() < indent && s.flow_level == 0 {
+                    // A tab where indentation is expected cannot continue the scalar.
+                    break
+                }
+                skip(src, mut s)
+            }
+        }
+        if saw_break { leading_breaks = true }
+        // A continuation line must be indented past the enclosing block collection, in flow
+        // context too (YAML 1.2.2 `s-flow-line-prefix`).
+        if saw_break && s.col.to_i64() < indent { break }
+        if s.pos >= src.len() { break }
+    }
+    s.tokens.push(Token { kind: .Scalar, start, end, style: .Plain })
+    if leading_breaks { s.simple_key_allowed = true }
+}
+
+priv fn fetch_block_scalar(src: [u8], mut s: Scanner) fails { SyntaxError } {
+    remove_simple_key(mut s)?
+    s.simple_key_allowed = true
+    let start = here(s)
+    let style: ScalarStyle = if byte_at(src, s.pos) == '|' { .Literal } else { .Folded }
+    skip(src, mut s)
+
+    // Header: chomping and indentation indicators in either order.
+    let increment: i64 = 0
+    let seen_chomp = false
+    for _ in 0..2 {
+        let c = byte_at(src, s.pos)
+        if (c == '+' || c == '-') && !seen_chomp {
+            seen_chomp = true
+            skip(src, mut s)
+        } else if c >= '0' && c <= '9' && increment == 0 {
+            if c == '0' { fail fail_at(s, "found an indentation indicator equal to 0") }
+            increment = (c - '0').to_i64()
+            skip(src, mut s)
+        }
+    }
+    let header_end = here(s)
+    while is_blank(byte_at(src, s.pos)) { skip(src, mut s) }
+    if byte_at(src, s.pos) == '#' {
+        if s.pos == header_end.offset { fail fail_at(s, "did not find expected comment or line break") }
+        let cstart = here(s)
+        while !is_break(byte_at(src, s.pos)) && s.pos < src.len() { skip(src, mut s) }
+        s.comments.push(Comment { start: cstart, end: s.pos })
+    }
+    let c = byte_at(src, s.pos)
+    if !(is_break(c) || s.pos >= src.len()) { fail fail_at(s, "did not find expected comment or line break") }
+    if s.pos >= src.len() {
+        s.tokens.push(Token { kind: .Scalar, start, end: here(s), style, indent: s.indent + 1 })
+        return
+    }
+    skip_break(src, mut s)
+
+    // Content indentation: given, or the first non-empty line's.
+    let min_indent: i64 = if s.indent < 0 { 0 } else { s.indent + 1 }
+    let indent: i64 = if increment > 0 { (if s.indent < 0 { 0 } else { s.indent }) + increment } else { -1 }
+    if indent < 0 {
+        // Auto-detect, checking leading empty lines are not more indented than the content.
+        let max_blank_col: i64 = 0
+        let p = s.pos
+        let col: i64 = 0
+        loop {
+            while byte_at(src, p) == ' ' { p += 1; col += 1 }
+            if byte_at(src, p) == '\t' && col < min_indent && blank_to_eol(src, p) {
+                fail SyntaxError { mark: here(s), msg: "found a tab character where an indentation space is expected" }
+            }
+            let ch = byte_at(src, p)
+            if is_break(ch) {
+                if col > max_blank_col { max_blank_col = col }
+                p += if ch == '\r' && byte_at(src, p + 1) == '\n' { 2 } else { 1 }
+                col = 0
+                continue
+            }
+            if p >= src.len() || (col == 0 && is_document_marker_at(src, p)) {
+                // Only empty lines: the scalar is empty. A last line of spaces counts.
+                if p >= src.len() && col > max_blank_col { max_blank_col = col }
+                indent = if max_blank_col > min_indent { max_blank_col } else { min_indent }
+                break
+            }
+            indent = if col > min_indent { col } else { min_indent }
+            if max_blank_col > indent {
+                fail SyntaxError { mark: here(s), msg: "found leading empty lines more indented than the content" }
+            }
+            break
+        }
+    }
+
+    // Content: every line indented at least `indent`, or empty.
+    loop {
+        let line_start = s.pos
+        let line_no = s.line
+        while s.col.to_i64() < indent && byte_at(src, s.pos) == ' ' { skip(src, mut s) }
+        let ch = byte_at(src, s.pos)
+        if s.pos >= src.len() { break }
+        if s.col == 0 && at_document_marker(src, s) { break }
+        if ch == '\t' && s.col.to_i64() < indent && blank_to_eol(src, s.pos) {
+            fail fail_at(s, "found a tab character where an indentation space is expected")
+        }
+        if is_break(ch) {
+            skip_break(src, mut s)
+            continue
+        }
+        if s.col.to_i64() < indent {
+            // A less indented line ends the scalar; rewind to the start of its line.
+            s.pos = line_start
+            s.line = line_no
+            s.col = 0
+            break
+        }
+        while !is_break(byte_at(src, s.pos)) && s.pos < src.len() { skip(src, mut s) }
+        if s.pos >= src.len() { break }
+        skip_break(src, mut s)
+    }
+    // The token ends where scanning stopped, after any trailing empty lines, so that keep
+    // chomping (`|+`) can count them.
+    s.tokens.push(Token { kind: .Scalar, start, end: here(s), style, indent })
+}

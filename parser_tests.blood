@@ -1,0 +1,100 @@
+namespace byamllint
+
+fn events_of(text: str) -> str fails { SyntaxError } {
+    byamllint.events.event_lines(std.bytes.of_str(text).view_of())?
+}
+
+fn error_of(text: str) -> Option<SyntaxError> {
+    let parsed = parse(std.bytes.of_str(text).view_of())
+    parsed.error
+}
+
+/// The error parsing `text` gives; a placeholder that fails the asserts when there is none.
+fn must_fail(text: str) -> SyntaxError {
+    error_of(text) ?? SyntaxError { mark: Mark { offset: 0, line: 999, col: 999 }, msg: "no error" }
+}
+
+fn kinds(text: str) -> Vec<TokenKind> {
+    let out: Vec<TokenKind> = []
+    for t in scan(std.bytes.of_str(text).view_of()).tokens { out.push(t.kind) }
+    out
+}
+
+test "block mappings and sequences scan to libyaml's token stream" {
+    let k = kinds("a: 1\nb:\n- x\n")
+    assert k.len() == 13
+    assert k[0] == .StreamStart && k[1] == .BlockMappingStart && k[2] == .Key && k[3] == .Scalar
+    assert k[4] == .Value && k[5] == .Scalar && k[6] == .Key && k[7] == .Scalar && k[8] == .Value
+    // `b:` is followed by an indentless sequence: no BlockSequenceStart.
+    assert k[9] == .BlockEntry && k[10] == .Scalar && k[11] == .BlockEnd && k[12] == .StreamEnd
+}
+
+test "tokens carry character columns and lines" {
+    let src = std.bytes.of_str("é: [1, {x: y}]  # c\n")
+    let s = scan(src.view_of())
+    assert s.error is .None
+    // KEY, the scalar `é` (2 bytes, 1 character), VALUE at column 1.
+    let v = s.tokens[4]
+    assert v.kind == .Value
+    assert v.start.col == 1 && v.start.offset == 2 && v.start.line == 0
+    assert s.tokens[5].kind == .FlowSequenceStart && s.tokens[5].start.col == 3
+    assert s.comments.len() == 1
+    assert s.comments[0].start.col == 16
+}
+
+test "comments inside scalars are not comments" {
+    let s = scan(std.bytes.of_str("a: \"x # no\"\nb: |\n  # no\nc: d#no\n").view_of())
+    assert s.comments.is_empty()
+}
+
+test "events follow the yaml-test-suite format" {
+    let e = events_of("--- !!str &a 'x'\n...\n")?
+    assert e == "+STR\n+DOC ---\n=VAL &a <tag:yaml.org,2002:str> 'x\n-DOC ...\n-STR\n"
+}
+
+test "keys in flow mappings may span lines, as YAML 1.2.2 allows" {
+    let e = events_of("{ \"foo\"\n  :bar, multi\n  line: v }\n")?
+    assert e == "+STR\n+DOC\n+MAP {}\n=VAL \"foo\n=VAL :bar\n=VAL :multi line\n=VAL :v\n-MAP\n-DOC\n-STR\n"
+}
+
+test "a bare document may follow a document end marker" {
+    let e = events_of("a\n...\nb\n")?
+    assert e == "+STR\n+DOC\n=VAL :a\n-DOC ...\n+DOC\n=VAL :b\n-DOC\n-STR\n"
+}
+
+test "syntax errors are found where the spec says the text goes wrong" {
+    let e = must_fail("a: [1\nb: 2\n")
+    assert e.mark.line == 1 && e.mark.col == 0
+    let t = must_fail("a:\n\t- b\n")
+    assert t.msg == "found a tab character where an indentation space is expected"
+    let k = must_fail("- a\nb: c\n")
+    assert k.mark.line == 1
+    assert error_of("a: b: c\n") is .Some(_)
+    assert error_of("%YAML 1.2\n%YAML 1.2\n---\n") is .Some(_)
+    assert error_of("- -\t- x\n") is .Some(_)
+}
+
+test "deep nesting is refused, not overflowed" {
+    let text = ""
+    for _ in 0..2000 { text = "$text[" }
+    let e = must_fail(text)
+    assert e.msg == "exceeded maximum nesting depth"
+}
+
+fn value_of(text: str) -> str {
+    let src = std.bytes.of_str(text)
+    let s = scan(src.view_of())
+    for t in s.tokens {
+        if t.kind is .Scalar { return scalar_text(src.view_of(), t) }
+    }
+    "<none>"
+}
+
+test "scalar values fold and unescape like the spec says" {
+    assert value_of("a\n  b\n\n  c\n") == "a b\nc"
+    assert value_of("'it''s\n  here'") == "it's here"
+    assert value_of("\"a\\tb\\x41\\u00e9\\\n  c\"") == "a\tbAéc"
+    assert value_of("|\n  a\n   b\n\n") == "a\n b\n"
+    assert value_of(">-\n  a\n  b\n\n  c\n") == "a b\nc"
+    assert value_of("|+\n  a\n\n") == "a\n\n"
+}
