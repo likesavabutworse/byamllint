@@ -1,3 +1,68 @@
-This is a Blood package (`package.blood` + `.blood` files).
-Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+## What byamllint is
+
+A YAML linter that reads yamllint's configs and `# yamllint` comments and reports the same
+problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does not.
+
+- **The spec decides parsing:** what is valid YAML, what a scalar means, where a syntax error
+  is. The references are the YAML 1.2.2 spec and the yaml-test-suite, never PyYAML's behavior.
+- **yamllint decides everything the spec doesn't:** rule semantics, message wording, config
+  format and discovery, disable comments, output formats, exit codes.
+- **Report every problem.** Never hide one to match yamllint's output count.
+- **Record every divergence from yamllint** in `docs/divergences.md`, with an example and the
+  reason (spec section, or yamllint bug). An undocumented difference is a bug.
+- **Config files** are read as YAML 1.2, except that options expecting a boolean also accept
+  `yes`/`no`/`on`/`off` (any case yamllint accepts), so existing yamllint configs keep working.
+- **Rules about YAML 1.1 readers** (`truthy`, `octal-values`) still flag 1.1-ambiguous values
+  like `yes` and `0755`; warning about those readers is their purpose.
+
+## References
+
+- yamllint 1.38.0 shows yamllint's behavior. Use only its documentation and observed output. 
+  Never copy its code or translate its tests.
+- Blood's `pkg/yaml` targets YAML 1.2.2: use it to cross-check parse results. It lacks
+  comments and indicator positions, so it cannot drive the rules.
+
+## Behavior to keep
+
+- Columns and lengths count Unicode characters, not bytes. A UTF-8 BOM is not text.
+- Problems come out line by line, and within a line in the config's rule order.
+- Config merging follows yamllint: re-enabling a base rule keeps its level and options, and
+  `yaml-files` is not inherited through `extends`.
+
+## Finish gate
+
+1. `blood check && blood lint && blood test`, then `blood build -o byamllint`.
+2. Line-rule parity with yamllint must stay exact:
+   PY=$(head -1 "$(command -v yamllint)" | cut -c3-)
+   $PY -I tools/parity/gen_line_cases.py /tmp/cases 3000 1
+   tools/parity/compare.sh ./byamllint '<config>' /tmp/cases/*.yaml   # prints nothing
+3. When a test expectation is in doubt, run yamllint on the input. Where the spec doesn't
+   decide, yamllint's output is the answer.
+
+
+## Blood traps hit here
+
+- Every call that can fail needs `?`, `f() catch { E { .. } => ... }` (no `try` before
+  `catch`), or `(try f()).ok()` to get an `Option`. `str.find` and `checked_*` fail; they
+  don't return `Option`.
+- A read parameter cannot end up in a returned value: take it as `move x: T`, or `.clone()` it.
+- A bare literal needs a type from its context: write `y == (if x { 1 } else { 0 })` with the
+  typed operand on the left, or annotate (`untyped_literal`).
+- Look up APIs with `blood map --sig 'std.sys.Fs.*'`. Dependency sources are in `.blood/pkgs/`.
+- Tests go in `*_tests.blood`. Tests that touch files use `provide { std.sys.MemFs }`.
+- `sed` is GNU sed: `sed -i 's/…/…/'`, not `sed -i ''`.
+
+## Layout
+
+| File | Contents |
+|---|---|
+| `problem.blood` | `Problem`, `Level` |
+| `source.blood` | decoding, line splitting, character columns |
+| `cval.blood` | config values loaded from YAML |
+| `rules.blood` | option schema of all 23 yamllint rules |
+| `config.blood` | load, `extends`, merge, validate, ignore patterns |
+| `line_rules.blood` | the five line rules |
+| `linter.blood` | runs the rules over a buffer |
+| `format.blood` | output formats |
+| `main.blood` | CLI, file walk, config discovery |
+| `tools/parity/` | random-input comparison with yamllint |
