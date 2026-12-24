@@ -97,42 +97,50 @@ priv fn named_rules(d: Directive, all: [str]) -> Vec<str> {
     out
 }
 
-/// Drops the problems that directives in `comments` turn off. `problems` are in line order;
-/// `all` lists the ids of the rules that ran.
+/// The rules off after each `disable`/`enable` directive, in order, with its line.
+priv struct OffState {
+    line: u64
+    off: Vec<str>
+}
+
+/// Drops the problems that directives in `comments` turn off. `all` lists the ids of the
+/// rules that ran.
 pub fn apply_directives(src: [u8], comments: [Comment], move problems: Vec<Problem>, all: [str]) -> Vec<Problem> {
     let ds = directives(src, comments)
     if ds.is_empty() { return problems }
-    let out: Vec<Problem> = []
-    // Rules off from `disable`/`enable` directives up to the current line.
+    // The rules off from each `disable`/`enable` directive on (they take effect on their
+    // own line).
+    let states: Vec<OffState> = []
     let off: Vec<str> = []
-    let next: u64 = 0
+    for d in ds {
+        match d.kind {
+            .Disable => {
+                for id in named_rules(d, all) {
+                    if !names_contain(off, id) { off.push(id.clone()) }
+                }
+            }
+            .Enable => {
+                let names = named_rules(d, all)
+                let kept: Vec<str> = []
+                for id in off {
+                    if !names_contain(names, id) { kept.push(id.clone()) }
+                }
+                off = kept
+            }
+            .DisableLine => continue,
+        }
+        states.push(OffState { line: d.line, off: off.clone() })
+    }
+    let out: Vec<Problem> = []
     for p in problems {
         if p.rule == "syntax" {
             out.push(p.clone())
             continue
         }
-        // `disable` and `enable` take effect on their own line.
-        while next < ds.len() && ds[next].line <= p.line {
-            let d = ds[next]
-            next += 1
-            match d.kind {
-                .Disable => {
-                    for id in named_rules(d, all) {
-                        if !names_contain(off, id) { off.push(id.clone()) }
-                    }
-                }
-                .Enable => {
-                    let names = named_rules(d, all)
-                    let kept: Vec<str> = []
-                    for id in off {
-                        if !names_contain(names, id) { kept.push(id.clone()) }
-                    }
-                    off = kept
-                }
-                .DisableLine => {}
-            }
-        }
-        if names_contain(off, p.rule) { continue }
+        // The last state at or before the problem's line.
+        let k = states.len()
+        while k > 0 && states[k - 1].line > p.line { k -= 1 }
+        if k > 0 && names_contain(states[k - 1].off, p.rule) { continue }
         let line_off = for d in ds {
             if d.kind is .DisableLine && d.line == p.line && (d.rules.is_empty() || names_contain(d.rules, p.rule)) {
                 break true

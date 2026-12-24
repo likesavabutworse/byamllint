@@ -80,40 +80,65 @@ priv fn is_ascii_space(c: u8) -> bool {
 }
 
 /// Lints decoded text `src` from `path` (empty for standard input) and returns the problems
-/// line by line, within a line in configuration order, with a syntax error placed by its
-/// position among them.
+/// in yamllint's order: as the tokens, comments and lines that produce them come, the token
+/// and comment problems of a line before its line-rule problems, with a syntax error placed
+/// by its position among them.
 pub fn lint(src: [u8], conf: Config, path: str) -> Vec<Problem> {
     let problems: Vec<Problem> = []
     let first = line_at(src, 0, 1)
     if disables_file(src, first) { return problems }
     let parsed = parse(src)
     let rules = active_line_rules(conf, path)
+    let token_rules = active_token_rules(conf, path)
+    let st = TokenState {}
+    let ti: u64 = 0
+    let ci: u64 = 0
+    // Token and comment rules read every token the scanner produced: a parser error does not
+    // stop them (a scanner error ends the tokens anyway), as in yamllint.
+    let nt = if token_rules.is_empty() { 0 } else { parsed.tokens.len() }
+    let nc = if token_rules.is_empty() { 0 } else { parsed.comments.len() }
 
-    if !rules.is_empty() {
-        let line = first
+    let line = first
+    loop {
+        // Tokens and comments starting on or before this line come first.
         loop {
-            for r in rules {
-                let found: Option<Problem> = match r.kind {
-                    .LineLength => check_line_length(src, line, r.line_length),
-                    .TrailingSpaces => check_trailing_spaces(src, line),
-                    .EmptyLines => check_empty_lines(src, line, r.empty_lines),
-                    .NewLineAtEof => check_new_line_at_end_of_file(src, line),
-                    .NewLines => check_new_lines(src, line, r.newline, r.newline_shown),
-                }
-                if found is .Some(p) {
-                    problems.push(Problem { rule: r.id.clone(), level: r.level, ..p })
-                }
+            let tok_next = ti < nt && parsed.tokens[ti].start.offset <= line.end
+            let com_next = ci < nc && parsed.comments[ci].start.offset <= line.end
+            if !tok_next && !com_next { break }
+            if tok_next && (!com_next || parsed.tokens[ti].start.offset <= parsed.comments[ci].start.offset) {
+                check_token(src, parsed.tokens, ti, token_rules, mut st, mut problems)
+                ti += 1
+            } else {
+                check_comment(src, parsed.comments[ci], parsed.tokens, ti, token_rules, mut st, mut problems)
+                ci += 1
             }
-            let next = next_line_start(src, line)
-            if next > src.len() { break }
-            line = line_at(src, next, line.no + 1)
         }
+        for r in rules {
+            let found: Option<Problem> = match r.kind {
+                .LineLength => check_line_length(src, line, r.line_length),
+                .TrailingSpaces => check_trailing_spaces(src, line),
+                .EmptyLines => check_empty_lines(src, line, r.empty_lines),
+                .NewLineAtEof => check_new_line_at_end_of_file(src, line),
+                .NewLines => check_new_lines(src, line, r.newline, r.newline_shown),
+            }
+            if found is .Some(p) {
+                problems.push(Problem { rule: r.id.clone(), level: r.level, ..p })
+            }
+        }
+        let next = next_line_start(src, line)
+        if next > src.len() { break }
+        line = line_at(src, next, line.no + 1)
+    }
+    while ti < nt {
+        check_token(src, parsed.tokens, ti, token_rules, mut st, mut problems)
+        ti += 1
     }
     if parsed.error is .Some(e) {
         insert_syntax_error(mut problems, syntax_problem(e))
     }
     let ids: Vec<str> = []
     for r in rules { ids.push(r.id.clone()) }
+    for r in token_rules { ids.push(r.id.clone()) }
     apply_directives(src, parsed.comments, problems, ids)
 }
 

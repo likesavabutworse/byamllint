@@ -1,0 +1,750 @@
+/// The rules that read the token stream and comments: spacing around indicators, comments,
+/// document markers, empty values, anchors and scalar values.
+namespace byamllint
+
+@derive(Copy, Eq, Show)
+pub enum TokenRuleKind {
+    Anchors
+    Braces
+    Brackets
+    Colons
+    Commas
+    Comments
+    CommentsIndentation
+    DocumentEnd
+    DocumentStart
+    EmptyValues
+    FloatValues
+    Hyphens
+    OctalValues
+    QuotedStrings
+    Truthy
+}
+
+/// How `required` of `quoted-strings` is set.
+@derive(Copy, Eq, Show)
+pub enum Required {
+    Always
+    Never
+    OnlyWhenNeeded
+}
+
+/// One enabled token or comment rule with its options read once. Each rule reads only the
+/// fields it has options for.
+pub struct TokenRule {
+    pub kind: TokenRuleKind
+    pub id: str
+    pub level: Level
+    // braces, brackets
+    pub forbid: bool = false
+    pub forbid_non_empty: bool = false
+    pub min_inside: i64 = 0
+    pub max_inside: i64 = 0
+    pub min_inside_empty: i64 = -1
+    pub max_inside_empty: i64 = -1
+    // colons, commas, hyphens
+    pub max_before: i64 = 0
+    pub min_after: i64 = 1
+    pub max_after: i64 = 1
+    // comments
+    pub require_starting_space: bool = true
+    pub ignore_shebangs: bool = true
+    pub min_from_content: i64 = 2
+    // document-start, document-end
+    pub present: bool = true
+    // empty-values
+    pub in_block_mappings: bool = true
+    pub in_flow_mappings: bool = true
+    pub in_block_sequences: bool = true
+    // float-values
+    pub require_numeral: bool = false
+    pub forbid_scientific: bool = false
+    pub forbid_nan: bool = false
+    pub forbid_inf: bool = false
+    // octal-values
+    pub forbid_implicit_octal: bool = true
+    pub forbid_explicit_octal: bool = true
+    // quoted-strings
+    pub quote_type: str = "any"
+    pub required: Required = .Always
+    pub extra_required: Vec<regex.PcreMatcher> = []
+    pub extra_allowed: Vec<regex.PcreMatcher> = []
+    pub allow_quoted_quotes: bool = false
+    // quoted-strings, truthy
+    pub check_keys: bool = false
+    // truthy
+    pub allowed_values: Vec<str> = []
+    pub allowed_shown: str = ""
+    // anchors
+    pub forbid_undeclared: bool = true
+    pub forbid_duplicated: bool = false
+    pub forbid_unused: bool = false
+}
+
+/// The PCRE matchers for `patterns`; one that does not compile matches nothing.
+priv fn matchers(patterns: [str]) -> Vec<regex.PcreMatcher> {
+    let out: Vec<regex.PcreMatcher> = []
+    for p in patterns {
+        let m = regex.compile_pcre(p) catch { regex.Refused { .. } => continue }
+        out.push(m)
+    }
+    out
+}
+
+/// Python's `sorted()` of strings joined as `[a, b]`.
+priv fn shown_sorted(values: [str]) -> str {
+    let v: Vec<str> = []
+    for x in values { v.push(x.clone()) }
+    // Insertion sort by bytes, as Python sorts ASCII strings.
+    for i in 1..v.len() {
+        let j = i
+        while j > 0 && byte_less(v[j], v[j - 1]) {
+            let t = v[j].clone()
+            v[j] = v[j - 1].clone()
+            v[j - 1] = t
+            j -= 1
+        }
+    }
+    let out = "["
+    for i in 0..v.len() {
+        out = if i == 0 { "$out${v[i]}" } else { "$out, ${v[i]}" }
+    }
+    "$out]"
+}
+
+priv fn byte_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+/// The token and comment rules of `conf` that apply to `path`, in configuration order.
+pub fn active_token_rules(conf: Config, path: str) -> Vec<TokenRule> {
+    let out: Vec<TokenRule> = []
+    for r in conf.rules {
+        if !r.applies_to(path) { continue }
+        let kind: TokenRuleKind = match r.id {
+            "anchors" => .Anchors,
+            "braces" => .Braces,
+            "brackets" => .Brackets,
+            "colons" => .Colons,
+            "commas" => .Commas,
+            "comments" => .Comments,
+            "comments-indentation" => .CommentsIndentation,
+            "document-end" => .DocumentEnd,
+            "document-start" => .DocumentStart,
+            "empty-values" => .EmptyValues,
+            "float-values" => .FloatValues,
+            "hyphens" => .Hyphens,
+            "octal-values" => .OctalValues,
+            "quoted-strings" => .QuotedStrings,
+            "truthy" => .Truthy,
+            _ => continue,
+        }
+        let t = TokenRule { kind, id: r.id.clone(), level: r.level }
+        match kind {
+            .Braces | .Brackets => {
+                t.forbid = r.flag("forbid")
+                t.forbid_non_empty = r.is_word("forbid", "non-empty")
+                t.min_inside = r.int("min-spaces-inside")
+                t.max_inside = r.int("max-spaces-inside")
+                t.min_inside_empty = r.int("min-spaces-inside-empty")
+                t.max_inside_empty = r.int("max-spaces-inside-empty")
+            }
+            .Colons => {
+                t.max_before = r.int("max-spaces-before")
+                t.max_after = r.int("max-spaces-after")
+            }
+            .Commas => {
+                t.max_before = r.int("max-spaces-before")
+                t.min_after = r.int("min-spaces-after")
+                t.max_after = r.int("max-spaces-after")
+            }
+            .Hyphens => t.max_after = r.int("max-spaces-after"),
+            .Comments => {
+                t.require_starting_space = r.flag("require-starting-space")
+                t.ignore_shebangs = r.flag("ignore-shebangs")
+                t.min_from_content = r.int("min-spaces-from-content")
+            }
+            .DocumentStart | .DocumentEnd => t.present = r.flag("present"),
+            .EmptyValues => {
+                t.in_block_mappings = r.flag("forbid-in-block-mappings")
+                t.in_flow_mappings = r.flag("forbid-in-flow-mappings")
+                t.in_block_sequences = r.flag("forbid-in-block-sequences")
+            }
+            .FloatValues => {
+                t.require_numeral = r.flag("require-numeral-before-decimal")
+                t.forbid_scientific = r.flag("forbid-scientific-notation")
+                t.forbid_nan = r.flag("forbid-nan")
+                t.forbid_inf = r.flag("forbid-inf")
+            }
+            .OctalValues => {
+                t.forbid_implicit_octal = r.flag("forbid-implicit-octal")
+                t.forbid_explicit_octal = r.flag("forbid-explicit-octal")
+            }
+            .QuotedStrings => {
+                t.quote_type = r.text("quote-type")
+                t.required = if r.is_word("required", "only-when-needed") { .OnlyWhenNeeded }
+                    else if r.flag("required") { .Always } else { .Never }
+                t.extra_required = matchers(r.strings("extra-required"))
+                t.extra_allowed = matchers(r.strings("extra-allowed"))
+                t.allow_quoted_quotes = r.flag("allow-quoted-quotes")
+                t.check_keys = r.flag("check-keys")
+            }
+            .Truthy => {
+                t.allowed_values = r.strings("allowed-values")
+                t.allowed_shown = shown_sorted(t.allowed_values)
+                t.check_keys = r.flag("check-keys")
+            }
+            .Anchors => {
+                t.forbid_undeclared = r.flag("forbid-undeclared-aliases")
+                t.forbid_duplicated = r.flag("forbid-duplicated-anchors")
+                t.forbid_unused = r.flag("forbid-unused-anchors")
+            }
+            _ => {}
+        }
+        out.push(t)
+    }
+    out
+}
+
+/// An anchor declared in the current document.
+priv struct AnchorRec {
+    name: str
+    line: u64
+    col: u64
+    used: bool
+}
+
+/// What the token rules remember while walking one buffer.
+pub struct TokenState {
+    anchors: Vec<AnchorRec> = []
+    /// A document has content or a `---` and no `...` yet.
+    doc_open: bool = false
+    /// No content token yet since the stream start or the last `...`.
+    awaiting_content: bool = true
+    /// The `%YAML` version of the current document is 1.2 (not 1.1 or none).
+    yaml12: bool = false
+    pending12: bool = false
+    pending_version: bool = false
+    /// The quote style `quoted-strings: {quote-type: consistent}` settled on: 0 none yet,
+    /// '\'' or '"'.
+    consistent_quote: u8 = 0
+    flow_depth: u64 = 0
+    /// The comment before the current element, if no token came after it.
+    last_comment_col: i64 = -1
+    schema11: Option<Schema11> = .None
+}
+
+/// YAML 1.1 implicit types (as PyYAML resolves them, with yamllint's `0o` octals).
+pub struct Schema11 {
+    int: regex.Matcher
+    float: regex.Matcher
+    timestamp: regex.Matcher
+}
+
+priv fn schema11() -> Option<Schema11> {
+    let int = regex.Matcher.compile("[-+]?0b[0-1_]+|[-+]?0[0-7_]+|[-+]?0o[0-7_]+|[-+]?(0|[1-9][0-9_]*)|[-+]?0x[0-9a-fA-F_]+|[-+]?[1-9][0-9_]*(:[0-5]?[0-9])+", regex.CompileOptions {}) catch { regex.Refused { .. } => return .None }
+    let float = regex.Matcher.compile("[-+]?([0-9][0-9_]*)\\.[0-9_]*([eE][-+][0-9]+)?|\\.[0-9][0-9_]*([eE][-+][0-9]+)?|[-+]?[0-9][0-9_]*(:[0-5]?[0-9])+\\.[0-9_]*|[-+]?\\.(inf|Inf|INF)|\\.(nan|NaN|NAN)", regex.CompileOptions {}) catch { regex.Refused { .. } => return .None }
+    let timestamp = regex.Matcher.compile("[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]|[0-9][0-9][0-9][0-9]-[0-9][0-9]?-[0-9][0-9]?([Tt]|[ \\t]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](\\.[0-9]*)?(([ \\t]*)Z|[ \\t]*[-+][0-9][0-9]?(:[0-9][0-9])?)?", regex.CompileOptions {}) catch { regex.Refused { .. } => return .None }
+    .Some(Schema11 { int, float, timestamp })
+}
+
+/// YAML 1.1 booleans (with `%YAML 1.2`, only the first six).
+priv fn is_bool_word(s: str, only12: bool) -> bool {
+    match s {
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE" => true,
+        "yes" | "Yes" | "YES" | "no" | "No" | "NO" | "on" | "On" | "ON" | "off" | "Off" | "OFF" => !only12,
+        _ => false,
+    }
+}
+
+priv fn among(words: [str], s: str) -> bool {
+    for w in words {
+        if w == s { return true }
+    }
+    false
+}
+
+/// Whether plain `s` is a string under the YAML 1.2 core schema.
+priv fn is_string12(s: str) -> bool {
+    match resolve_plain(s) {
+        .Str(_) | .Word11 { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether plain `s` is a string for a YAML 1.1 reader.
+priv fn is_string11(s: str, sch: Schema11) -> bool {
+    if s == "" || s == "~" || s == "null" || s == "Null" || s == "NULL" || s == "<<" || s == "=" { return false }
+    if is_bool_word(s, false) { return false }
+    !(sch.int.matches(s) || sch.float.matches(s) || sch.timestamp.matches(s))
+}
+
+/// Problem `desc` of rule `r` at 1-based `line` and `col`.
+priv fn report(mut out: Vec<Problem>, r: TokenRule, line: u64, col: u64, move desc: str) {
+    out.push(Problem { line, column: col, desc, rule: r.id.clone(), level: r.level })
+}
+
+/// Spaces between `token` and the `next` token on the same line, against `min` and `max`
+/// (-1 for no limit).
+priv fn spaces_after(mut out: Vec<Problem>, r: TokenRule, token: Token, next: Token, min: i64, max: i64, few: str, many: str) {
+    if next.start.line != token.end.line { return }
+    let spaces = next.start.col.to_i64() - token.end.col.to_i64()
+    if max != -1 && spaces > max {
+        report(mut out, r, token.end.line + 1, next.start.col, move many.clone())
+    } else if min != -1 && spaces < min {
+        report(mut out, r, token.end.line + 1, next.start.col + 1, move few.clone())
+    }
+}
+
+/// Spaces between the `prev` token on the same line and `token`.
+priv fn spaces_before(mut out: Vec<Problem>, r: TokenRule, token: Token, prev: Token, min: i64, max: i64, few: str, many: str) {
+    if prev.end.line != token.start.line { return }
+    let spaces = token.start.col.to_i64() - prev.end.col.to_i64()
+    if max != -1 && spaces > max {
+        report(mut out, r, token.start.line + 1, token.start.col, move many.clone())
+    } else if min != -1 && spaces < min {
+        report(mut out, r, token.start.line + 1, token.start.col + 1, move few.clone())
+    }
+}
+
+priv fn text_at(src: [u8], a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if b > a { out.push_bytes(src[a..b]) }
+    out.into_str_lossy()
+}
+
+/// The indentation (leading spaces) of the line holding byte `offset`.
+priv fn line_indent(src: [u8], offset: u64) -> u64 {
+    let start = offset
+    while start > 0 && src[start - 1] != '\n' && src[start - 1] != '\r' { start -= 1 }
+    let i = start
+    while i < src.len() && src[i] == ' ' { i += 1 }
+    i - start
+}
+
+/// Updates the document and anchor bookkeeping for token `i`, reporting what ends with a
+/// document (unused anchors, a missing `...`).
+priv fn track_documents(src: [u8], tokens: [Token], i: u64, rules: [TokenRule], mut st: TokenState, mut out: Vec<Problem>) {
+    let t = tokens[i]
+    let ends_document = match t.kind {
+        .DocumentStart => st.doc_open,
+        .DocumentEnd => true,
+        .StreamEnd => st.doc_open,
+        _ => false,
+    }
+    if ends_document {
+        for r in rules {
+            if r.kind is .Anchors && r.forbid_unused {
+                for a in st.anchors {
+                    if !a.used { report(mut out, r, a.line + 1, a.col + 1, move "found unused anchor \"${a.name}\"") }
+                }
+            }
+            if r.kind is .DocumentEnd && r.present && !(t.kind is .DocumentEnd) {
+                let line = if t.kind is .StreamEnd { last_line(src) } else { t.start.line + 1 }
+                report(mut out, r, line, 1, move "missing document end \"...\"")
+            }
+        }
+        st.anchors = []
+    }
+    match t.kind {
+        .VersionDirective => {
+            st.pending_version = true
+            st.pending12 = directive_is_12(src, t)
+        }
+        .DocumentStart => {
+            st.yaml12 = st.pending_version && st.pending12
+            st.pending_version = false
+            st.doc_open = true
+            st.awaiting_content = false
+        }
+        .DocumentEnd => {
+            st.doc_open = false
+            st.awaiting_content = true
+            st.yaml12 = false
+        }
+        .StreamStart | .StreamEnd | .TagDirective | .ReservedDirective => {}
+        _ => {
+            st.doc_open = true
+            st.awaiting_content = false
+        }
+    }
+}
+
+/// The 1-based number of the file's last line (the one before the final line break).
+priv fn last_line(src: [u8]) -> u64 {
+    let lines: u64 = 1
+    for i in 0..src.len() {
+        if src[i] == '\n' || (src[i] == '\r' && (i + 1 >= src.len() || src[i + 1] != '\n')) { lines += 1 }
+    }
+    let ends_with_break = src.len() > 0 && (src[src.len() - 1] == '\n' || src[src.len() - 1] == '\r')
+    if ends_with_break && lines > 1 { lines - 1 } else { lines }
+}
+
+priv fn directive_is_12(src: [u8], t: Token) -> bool {
+    let i = t.start.offset + 5
+    while i < t.end.offset && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+    bytes_at(src, i, "1.2") && i + 3 == t.end.offset
+}
+
+/// Runs the token rules on token `i`.
+pub fn check_token(src: [u8], tokens: [Token], i: u64, rules: [TokenRule], mut st: TokenState, mut out: Vec<Problem>) {
+    let t = tokens[i]
+    // document-start looks at the first content token before the bookkeeping changes.
+    let first_content = st.awaiting_content && !(t.kind is .StreamStart || t.kind is .StreamEnd
+        || t.kind is .VersionDirective || t.kind is .TagDirective || t.kind is .ReservedDirective
+        || t.kind is .DocumentEnd)
+    track_documents(src, tokens, i, rules, mut st, mut out)
+    st.last_comment_col = -1
+    let has_prev = i > 0
+    let prev = if has_prev { tokens[i - 1] } else { t }
+    let has_next = i + 1 < tokens.len()
+    let next = if has_next { tokens[i + 1] } else { t }
+    for r in rules {
+        match r.kind {
+            .DocumentStart => {
+                if t.kind is .DocumentStart && !r.present {
+                    report(mut out, r, t.start.line + 1, t.start.col + 1, move "found forbidden document start \"---\"")
+                } else if first_content && r.present && !(t.kind is .DocumentStart) {
+                    report(mut out, r, t.start.line + 1, 1, move "missing document start \"---\"")
+                }
+            }
+            .DocumentEnd => {
+                if t.kind is .DocumentEnd && !r.present {
+                    report(mut out, r, t.start.line + 1, t.start.col + 1, move "found forbidden document end \"...\"")
+                }
+            }
+            .Braces => check_braces(mut out, r, t, prev, next, has_next, .FlowMappingStart, .FlowMappingEnd, "flow mapping", "braces"),
+            .Brackets => check_braces(mut out, r, t, prev, next, has_next, .FlowSequenceStart, .FlowSequenceEnd, "flow sequence", "brackets"),
+            .Colons => {
+                if t.kind is .Value {
+                    // An alias may keep one space before `:`, which is part of no anchor name.
+                    let alias_gap = prev.kind is .Alias && t.start.col == prev.end.col + 1 && prev.end.line == t.start.line
+                    if has_prev && r.max_before != -1 && !alias_gap {
+                        spaces_before(mut out, r, t, prev, -1, r.max_before, "", "too many spaces before colon")
+                    }
+                    if has_next && r.max_after != -1 {
+                        spaces_after(mut out, r, t, next, -1, r.max_after, "", "too many spaces after colon")
+                    }
+                } else if t.kind is .Key && t.end.offset > t.start.offset && has_next && r.max_after != -1 {
+                    spaces_after(mut out, r, t, next, -1, r.max_after, "", "too many spaces after question mark")
+                }
+            }
+            .Commas => {
+                if t.kind is .FlowEntry {
+                    if has_prev && r.max_before != -1 {
+                        if prev.end.line < t.start.line {
+                            let col = if t.start.col < 1 { 1 } else { t.start.col }
+                            report(mut out, r, t.start.line + 1, col, move "too many spaces before comma")
+                        } else {
+                            spaces_before(mut out, r, t, prev, -1, r.max_before, "", "too many spaces before comma")
+                        }
+                    }
+                    if has_next {
+                        spaces_after(mut out, r, t, next, r.min_after, r.max_after, "too few spaces after comma", "too many spaces after comma")
+                    }
+                }
+            }
+            .Hyphens => {
+                if t.kind is .BlockEntry && has_next {
+                    spaces_after(mut out, r, t, next, -1, r.max_after, "", "too many spaces after hyphen")
+                }
+            }
+            .EmptyValues => {
+                if t.kind is .Value && has_next {
+                    if r.in_block_mappings && (next.kind is .Key || next.kind is .BlockEnd) {
+                        report(mut out, r, t.end.line + 1, t.end.col + 1, move "empty value in block mapping")
+                    } else if r.in_flow_mappings && (next.kind is .FlowEntry || next.kind is .FlowMappingEnd) {
+                        report(mut out, r, t.end.line + 1, t.end.col + 1, move "empty value in flow mapping")
+                    }
+                } else if t.kind is .BlockEntry && has_next && r.in_block_sequences
+                    && (next.kind is .BlockEntry || next.kind is .BlockEnd || next.kind is .Key) {
+                    report(mut out, r, t.end.line + 1, t.end.col + 1, move "empty value in block sequence")
+                }
+            }
+            .Anchors => check_anchors(src, mut out, r, t, st),
+            .FloatValues | .OctalValues | .Truthy | .QuotedStrings => {
+                if t.kind is .Scalar { check_scalar(src, mut out, r, t, prev, has_prev, mut st) }
+            }
+            _ => {}
+        }
+    }
+    // Anchors are recorded after every rule has looked at this token.
+    if t.kind is .Anchor {
+        let name = text_at(src, t.start.offset + 1, t.end.offset)
+        let found = false
+        for a in mut st.anchors {
+            if a.name == name {
+                a.line = t.start.line
+                a.col = t.start.col
+                a.used = false
+                found = true
+            }
+        }
+        if !found { st.anchors.push(AnchorRec { name, line: t.start.line, col: t.start.col, used: false }) }
+    } else if t.kind is .Alias {
+        let name = text_at(src, t.start.offset + 1, t.end.offset)
+        for a in mut st.anchors {
+            if a.name == name { a.used = true }
+        }
+    }
+    match t.kind {
+        .FlowSequenceStart | .FlowMappingStart => st.flow_depth += 1,
+        .FlowSequenceEnd | .FlowMappingEnd => if st.flow_depth > 0 { st.flow_depth -= 1 },
+        _ => {}
+    }
+}
+
+priv fn check_anchors(src: [u8], mut out: Vec<Problem>, r: TokenRule, t: Token, st: TokenState) {
+    if t.kind is .Anchor && r.forbid_duplicated {
+        let name = text_at(src, t.start.offset + 1, t.end.offset)
+        for a in st.anchors {
+            if a.name == name {
+                report(mut out, r, t.start.line + 1, t.start.col + 1, move "found duplicated anchor \"$name\"")
+                return
+            }
+        }
+    } else if t.kind is .Alias && r.forbid_undeclared {
+        let name = text_at(src, t.start.offset + 1, t.end.offset)
+        for a in st.anchors {
+            if a.name == name { return }
+        }
+        report(mut out, r, t.start.line + 1, t.start.col + 1, move "found undeclared alias \"$name\"")
+    }
+}
+
+priv fn check_braces(mut out: Vec<Problem>, r: TokenRule, t: Token, prev: Token, next: Token, has_next: bool, open: TokenKind, close: TokenKind, what: str, word: str) {
+    if t.kind == open && has_next {
+        let empty = next.kind == close
+        if r.forbid || (r.forbid_non_empty && !empty) {
+            // A forbidden collection is not also checked for spaces after its opening.
+            report(mut out, r, t.end.line + 1, t.end.col + 1, move "forbidden $what")
+        } else if empty {
+            let min = if r.min_inside_empty != -1 { r.min_inside_empty } else { r.min_inside }
+            let max = if r.max_inside_empty != -1 { r.max_inside_empty } else { r.max_inside }
+            spaces_after(mut out, r, t, next, min, max, "too few spaces inside empty $word", "too many spaces inside empty $word")
+        } else {
+            spaces_after(mut out, r, t, next, r.min_inside, r.max_inside, "too few spaces inside $word", "too many spaces inside $word")
+        }
+    } else if t.kind == close && !(prev.kind == open) {
+        spaces_before(mut out, r, t, prev, r.min_inside, r.max_inside, "too few spaces inside $word", "too many spaces inside $word")
+    }
+}
+
+/// Runs the comment rules on comment `c`; `next` is the token after it.
+pub fn check_comment(src: [u8], c: Comment, tokens: [Token], next_token: u64, rules: [TokenRule], mut st: TokenState, mut out: Vec<Problem>) {
+    let line_start = c.start.offset - c.start.col
+    // Inline: content precedes the comment on its line.
+    let j = c.start.offset
+    while j > line_start && (src[j - 1] == ' ' || src[j - 1] == '\t') { j -= 1 }
+    let inline = j > line_start
+    for r in rules {
+        match r.kind {
+            .Comments => {
+                if inline && r.min_from_content != -1 {
+                    let spaces = (c.start.offset - j).to_i64()
+                    if spaces < r.min_from_content {
+                        report(mut out, r, c.start.line + 1, c.start.col + 1, move "too few spaces before comment: expected ${r.min_from_content}")
+                    }
+                }
+                if r.require_starting_space {
+                    let k = c.start.offset + 1
+                    while k < c.end && src[k] == '#' { k += 1 }
+                    let shebang = r.ignore_shebangs && c.start.offset == 0 && c.end > 1 && src[1] == '!'
+                    if k < c.end && src[k] != ' ' && !shebang {
+                        report(mut out, r, c.start.line + 1, c.start.col + (k - c.start.offset) + 1, move "missing starting space in comment")
+                    }
+                }
+            }
+            .CommentsIndentation => {
+                if !inline {
+                    let col = c.start.col.to_i64()
+                    let next_indent: i64 = if next_token < tokens.len() {
+                        let n = tokens[next_token]
+                        if n.kind is .StreamEnd || n.kind is .DocumentStart || n.kind is .DocumentEnd { 0 } else { n.start.col.to_i64() }
+                    } else { 0 }
+                    // The line before: the previous comment line, or the last token's line.
+                    let prev_indent: i64 = if st.last_comment_col >= 0 { st.last_comment_col }
+                        else if next_token > 0 && next_token - 1 < tokens.len() && !(tokens[next_token - 1].kind is .StreamStart) {
+                            line_indent(src, tokens[next_token - 1].end.offset).to_i64()
+                        } else { 0 }
+                    if !(col == next_indent || (prev_indent > next_indent && col == prev_indent)) {
+                        report(mut out, r, c.start.line + 1, c.start.col + 1, move "comment not indented like content")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    st.last_comment_col = if inline { -1 } else { c.start.col.to_i64() }
+}
+
+/// Whether `s` is a YAML float: `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`.
+priv fn float_parts(s: str) -> (bool, bool, bool) {
+    // (is a float, has an exponent, starts with a `.` after the sign)
+    let n = s.len()
+    let i: u64 = 0
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+    let dot_first = i < n && s.byte(i) == '.'
+    let int_digits: u64 = 0
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1; int_digits += 1 }
+    let frac_digits: u64 = 0
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1; frac_digits += 1 }
+    }
+    if int_digits == 0 && frac_digits == 0 { return (false, false, false) }
+    if dot_first && frac_digits == 0 { return (false, false, false) }
+    let exp = false
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let d: u64 = 0
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1; d += 1 }
+        if d == 0 { return (false, false, false) }
+        exp = true
+    }
+    (i == n, exp, dot_first)
+}
+
+priv fn all_in(s: str, from: u64, lo: u8, hi: u8) -> bool {
+    if from >= s.len() { return false }
+    for k in from..s.len() {
+        if s.byte(k) < lo || s.byte(k) > hi { return false }
+    }
+    true
+}
+
+priv fn check_scalar(src: [u8], mut out: Vec<Problem>, r: TokenRule, t: Token, prev: Token, has_prev: bool, mut st: TokenState) {
+    let tagged = has_prev && prev.kind is .Tag
+    let is_key = has_prev && prev.kind is .Key
+    let plain = t.style is .Plain
+    match r.kind {
+        .FloatValues => {
+            if !plain || tagged { return }
+            let s = scalar_text(src, t)
+            if r.forbid_nan && (s == ".nan" || s == ".NaN" || s == ".NAN") {
+                report(mut out, r, t.start.line + 1, t.start.col + 1, move "forbidden not a number value \"$s\"")
+            }
+            let signed = s.starts_with("-") || s.starts_with("+")
+            let inf = s == ".inf" || s == ".Inf" || s == ".INF" || (signed && (s.ends_with(".inf") || s.ends_with(".Inf") || s.ends_with(".INF")) && s.len() == 5)
+            if r.forbid_inf && inf {
+                report(mut out, r, t.start.line + 1, t.start.col + 1, move "forbidden infinite value \"$s\"")
+            }
+            let (is_float, exp, dot_first) = float_parts(s)
+            if is_float && exp && r.forbid_scientific {
+                report(mut out, r, t.start.line + 1, t.start.col + 1, move "forbidden scientific notation \"$s\"")
+            }
+            if is_float && dot_first && r.require_numeral {
+                report(mut out, r, t.start.line + 1, t.start.col + 1, move "forbidden decimal missing 0 prefix \"$s\"")
+            }
+        }
+        .OctalValues => {
+            if !plain || tagged { return }
+            let s = scalar_text(src, t)
+            if r.forbid_implicit_octal && s.len() > 1 && s.byte(0) == '0' && all_in(s, 1, '0', '7') {
+                report(mut out, r, t.end.line + 1, t.end.col + 1, move "forbidden implicit octal value \"$s\"")
+            }
+            if r.forbid_explicit_octal && s.len() > 2 && s.starts_with("0o") && all_in(s, 2, '0', '7') {
+                report(mut out, r, t.end.line + 1, t.end.col + 1, move "forbidden explicit octal value \"$s\"")
+            }
+        }
+        .Truthy => {
+            if !plain || tagged || (is_key && !r.check_keys) { return }
+            let s = scalar_text(src, t)
+            let truthy = is_bool_word(s, st.yaml12)
+            if truthy && !among(r.allowed_values, s) {
+                report(mut out, r, t.start.line + 1, t.start.col + 1, move "truthy value should be one of ${r.allowed_shown}")
+            }
+        }
+        .QuotedStrings => {
+            // Only a core-schema tag (`!!str`) fixes the type; a custom tag does not.
+            let core_tag = tagged && bytes_at(src, prev.start.offset, "!!")
+            check_quoted(src, mut out, r, t, core_tag, is_key, mut st)
+        }
+        _ => {}
+    }
+}
+
+priv fn any_match(ms: [regex.PcreMatcher], s: str) -> bool {
+    for m in ms {
+        if m.is_match(std.bytes.of_str(s).view_of()) { return true }
+    }
+    false
+}
+
+/// Whether plain `s` is a string for the readers the document targets: YAML 1.2 with a
+/// `%YAML 1.2` directive, otherwise both YAML 1.1 and 1.2 readers.
+priv fn plain_is_string(s: str, mut st: TokenState) -> bool {
+    if !is_string12(s) { return false }
+    if st.yaml12 { return true }
+    if st.schema11 is .None { st.schema11 = schema11() }
+    match st.schema11 {
+        .Some(sch) => is_string11(s, sch),
+        .None => true,
+    }
+}
+
+/// Whether value `v` can be written as a plain scalar with the same value.
+priv fn plain_representable(v: str, in_flow: bool) -> bool {
+    if v.is_empty() { return false }
+    if in_flow {
+        for k in 0..v.len() {
+            let c = v.byte(k)
+            if c == ',' || c == '[' || c == ']' || c == '{' || c == '}' { return false }
+        }
+    }
+    // Scanned as a sequence entry, as a value never starts a line: `---` there is text.
+    let bytes = std.bytes.of_str("- $v")
+    let s = scan(bytes.view_of())
+    if s.error is .Some(_) || !s.comments.is_empty() || s.tokens.len() != 6 { return false }
+    let t = s.tokens[3]
+    t.kind is .Scalar && t.style is .Plain && scalar_text(bytes.view_of(), t) == v
+}
+
+priv fn check_quoted(src: [u8], mut out: Vec<Problem>, r: TokenRule, t: Token, tagged: bool, is_key: bool, mut st: TokenState) {
+    if is_key && !r.check_keys { return }
+    if tagged || t.style is .Literal || t.style is .Folded { return }
+    let what = if is_key { "key" } else { "value" }
+    let line = t.start.line + 1
+    let col = t.start.col + 1
+    let v = scalar_text(src, t)
+    if t.style is .Plain {
+        if !plain_is_string(v, mut st) { return }
+        if r.required is .Always {
+            report(mut out, r, line, col, move "string $what is not quoted with ${r.quote_type} quotes")
+        } else if any_match(r.extra_required, v) {
+            report(mut out, r, line, col, move "string $what is not quoted")
+        }
+        return
+    }
+    let quote: u8 = if t.style is .Single { '\'' } else { '"' }
+    if r.required is .OnlyWhenNeeded {
+        let raw = text_at(src, t.start.offset, t.end.offset)
+        let needed = (quote == '"' && raw.contains("\\"))
+            || !plain_representable(v, st.flow_depth > 0) || !plain_is_string(v, mut st)
+        if !needed && !any_match(r.extra_allowed, v) && !any_match(r.extra_required, v) {
+            report(mut out, r, line, col, move "string $what is redundantly quoted with ${r.quote_type} quotes")
+            return
+        }
+    }
+    let wanted: u8 = match r.quote_type {
+        "single" => '\'',
+        "double" => '"',
+        "consistent" => {
+            if st.consistent_quote == 0 { st.consistent_quote = quote }
+            st.consistent_quote
+        }
+        _ => quote,
+    }
+    if quote != wanted {
+        // `allow-quoted-quotes`: the other quote is fine when the value holds the wanted one.
+        let holds_wanted = if wanted == '\'' { v.contains("'") } else { v.contains("\"") }
+        if !(r.allow_quoted_quotes && holds_wanted) {
+            report(mut out, r, line, col, move "string $what is not quoted with ${r.quote_type} quotes")
+        }
+    }
+}

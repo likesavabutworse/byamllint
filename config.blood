@@ -532,3 +532,22 @@ pub fn RuleConf.text(rule: RuleConf, name: str) -> str {
         _ => "",
     }
 }
+
+/// Whether an option of an enabled rule is the string `word` (as `forbid: non-empty`).
+pub fn RuleConf.is_word(rule: RuleConf, name: str, word: str) -> bool {
+    match find_entry(rule.opts, name) {
+        .Some(.Str(t)) => t == word,
+        _ => false,
+    }
+}
+
+/// The strings of a list option of an enabled rule.
+pub fn RuleConf.strings(rule: RuleConf, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if find_entry(rule.opts, name) is .Some(.List(items)) {
+        for it in items {
+            if it is .Str(t) { out.push(t.clone()) }
+        }
+    }
+    out
+}

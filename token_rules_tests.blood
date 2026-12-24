@@ -1,0 +1,97 @@
+namespace byamllint
+
+/// Problems as `line:column message`, joined by `|`.
+fn problems_of(conf_text: str, text: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    let conf = load_config_text(conf_text)?
+    let out = ""
+    for p in lint(std.bytes.of_str(text).view_of(), conf, "f.yaml") {
+        let item = "${p.line}:${p.column} ${p.desc}"
+        out = if out.is_empty() { item } else { "$out|$item" }
+    }
+    out
+}
+
+test "braces and brackets check spaces inside and forbid" {
+    provide { std.sys.MemFs } {
+        let c = "rules: {braces: {min-spaces-inside: 1, max-spaces-inside: 1, min-spaces-inside-empty: 1, max-spaces-inside-empty: 1}}"
+        assert problems_of(c, "a: {x: 1}\nb: {}\nc: {   }\nd: {  x: 1  }\n")? == "1:5 too few spaces inside braces|1:9 too few spaces inside braces|2:5 too few spaces inside empty braces|3:7 too many spaces inside empty braces|4:6 too many spaces inside braces|4:12 too many spaces inside braces"
+        // A forbidden sequence is not also checked after its opening bracket.
+        assert problems_of("rules: {brackets: {forbid: non-empty}}", "a: [ 1 ]\nb: [ ]\n")? == "1:5 forbidden flow sequence|1:7 too many spaces inside brackets|2:5 too many spaces inside empty brackets"
+    }
+}
+
+test "colons, commas and hyphens check the spaces around them" {
+    provide { std.sys.MemFs } {
+        assert problems_of("rules: {colons: enable}", "a  :   1\n?   b\n:   2\n*x : 3\n*y  : 4\n")? == "1:3 too many spaces before colon|1:7 too many spaces after colon|2:4 too many spaces after question mark|3:4 too many spaces after colon|5:4 too many spaces before colon"
+        assert problems_of("rules: {commas: enable}", "a: [1 ,2,   3]\nb: [1,]\nc: [1\n  , 2]\n")? == "1:6 too many spaces before comma|1:8 too few spaces after comma|1:12 too many spaces after comma|2:7 too few spaces after comma|4:2 too many spaces before comma"
+        assert problems_of("rules: {hyphens: enable}", "-   a\n-  - b\n")? == "1:4 too many spaces after hyphen|2:3 too many spaces after hyphen"
+    }
+}
+
+test "comments need a starting space and room from content" {
+    provide { std.sys.MemFs } {
+        assert problems_of("rules: {comments: enable}", "#!/bin/x\na: 1 #c\n##y\nb: 2  #\n")? == "2:6 too few spaces before comment: expected 2|2:7 missing starting space in comment|3:3 missing starting space in comment"
+    }
+}
+
+test "comments are indented like the next content or the deeper previous line" {
+    provide { std.sys.MemFs } {
+        let c = "rules: {comments-indentation: enable}"
+        assert problems_of(c, "a:\n    b: 1\n  # c\nd: 2\n")? == "3:3 comment not indented like content"
+        assert problems_of(c, "obj1:\n  - item A\n  # - item B\n# second\nobj2: []\n")? == ""
+        assert problems_of(c, "a:\n  b:\n    c: 1\n# x\n    # y\n  d: 2\n")? == "4:1 comment not indented like content|5:5 comment not indented like content"
+    }
+}
+
+test "document markers are required or forbidden" {
+    provide { std.sys.MemFs } {
+        assert problems_of("rules: {document-start: enable}", "# c\n\n  a: 1\n")? == "3:1 missing document start \"---\""
+        assert problems_of("rules: {document-start: {present: false}}", "---\na: 1\n--- b\n")? == "1:1 found forbidden document start \"---\"|3:1 found forbidden document start \"---\""
+        assert problems_of("rules: {document-end: enable}", "---\na: 1\n---\nb: 2\n")? == "3:1 missing document end \"...\"|4:1 missing document end \"...\""
+        // Without a final line break the last line is still the one reported.
+        assert problems_of("rules: {document-end: enable}", "---\na: 1")? == "2:1 missing document end \"...\""
+        assert problems_of("rules: {document-end: {present: false}}", "---\na: 1\n...\n")? == "3:1 found forbidden document end \"...\""
+        assert problems_of("rules: {document-end: enable}", "# only\n")? == ""
+    }
+}
+
+test "empty values are found in block and flow mappings and block sequences" {
+    provide { std.sys.MemFs } {
+        assert problems_of("rules: {empty-values: enable}", "a:\nb: {x: , y:}\nc:\n  -\n  - d\ne: [f: , g]\nh: [i: ]\n")? == "1:3 empty value in block mapping|2:7 empty value in flow mapping|2:12 empty value in flow mapping|4:4 empty value in block sequence|6:7 empty value in flow mapping"
+    }
+}
+
+test "float, octal and truthy values are checked on untagged plain scalars" {
+    provide { std.sys.MemFs } {
+        let f = "rules: {float-values: {forbid-inf: true, forbid-nan: true, forbid-scientific-notation: true, require-numeral-before-decimal: true}}"
+        assert problems_of(f, "a: .5e3\nb: -.inf\nc: .NaN\nd: -.NAN\ne: !!float .5\nf: '1e5'\n")? == "1:4 forbidden scientific notation \".5e3\"|1:4 forbidden decimal missing 0 prefix \".5e3\"|2:4 forbidden infinite value \"-.inf\"|3:4 forbidden not a number value \".NaN\""
+        assert problems_of("rules: {octal-values: enable}", "a: 010\nb: 0o17\nc: \"010\"\nd: 08\n010: x\ne: !!int 010\n")? == "1:7 forbidden implicit octal value \"010\"|2:8 forbidden explicit octal value \"0o17\"|5:4 forbidden implicit octal value \"010\""
+        assert problems_of("rules: {truthy: enable}", "a: yes\nOn: b\nc: !!bool yes\nd: [no, \"yes\", True]\n")? == "1:4 truthy value should be one of [false, true]|2:1 truthy value should be one of [false, true]|4:5 truthy value should be one of [false, true]|4:16 truthy value should be one of [false, true]"
+        // With `%YAML 1.2`, only 1.2's booleans count, and only in that document.
+        assert problems_of("rules: {truthy: enable}", "%YAML 1.2\n---\na: yes\nb: True\n...\n---\nc: yes\n")? == "4:4 truthy value should be one of [false, true]|7:4 truthy value should be one of [false, true]"
+    }
+}
+
+test "anchors report duplicates, undeclared aliases and unused anchors per document" {
+    provide { std.sys.MemFs } {
+        let c = "rules: {anchors: {forbid-undeclared-aliases: true, forbid-duplicated-anchors: true, forbid-unused-anchors: true}}"
+        assert problems_of(c, "- &a x\n- &a y\n- *b\n- &c z\n---\n- *a\n")? == "2:3 found duplicated anchor \"a\"|3:3 found undeclared alias \"b\"|2:3 found unused anchor \"a\"|4:3 found unused anchor \"c\"|6:3 found undeclared alias \"a\""
+    }
+}
+
+test "quoted-strings checks quoting against the readers' types" {
+    provide { std.sys.MemFs } {
+        assert problems_of("rules: {quoted-strings: enable}", "a: b\nc: \"d\"\ne: 1\nf: true\ng: 2001-12-14\nh: [i, \"j\"]\nk: !!str l\nm: !custom n\no: &x p\n")? == "1:4 string value is not quoted with any quotes|6:5 string value is not quoted with any quotes|8:12 string value is not quoted with any quotes|9:7 string value is not quoted with any quotes"
+        let only = "rules: {quoted-strings: {quote-type: double, required: only-when-needed}}"
+        assert problems_of(only, "a: \"b\"\nc: \"1\"\nd: \"yes\"\ne: \"# x\"\nf: 'h'\ng: \"-x\"\nh: \"x \"\ni: \"---\"\nj: \"1e5\"\n")? == "1:4 string value is redundantly quoted with double quotes|5:4 string value is redundantly quoted with double quotes|6:4 string value is redundantly quoted with double quotes|8:4 string value is redundantly quoted with double quotes"
+        assert problems_of("rules: {quoted-strings: {quote-type: consistent}}", "a: \"b\"\nc: 'd'\n")? == "2:4 string value is not quoted with consistent quotes"
+        assert problems_of("rules: {quoted-strings: {required: false, extra-required: [^http]}}", "- http://x\n- y\n")? == "1:3 string value is not quoted"
+    }
+}
+
+test "token problems of a line come before its line problems, in stream order" {
+    provide { std.sys.MemFs } {
+        let c = "rules: {anchors: {forbid-unused-anchors: true}, trailing-spaces: enable, colons: enable}"
+        assert problems_of(c, "- &a x  \n- b:  1  \n")? == "1:7 trailing spaces|2:6 too many spaces after colon|2:8 trailing spaces|1:3 found unused anchor \"a\""
+    }
+}

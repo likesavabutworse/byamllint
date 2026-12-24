@@ -49,3 +49,14 @@ is placed among them by line and column.
 The line is scanned on its own, as yamllint does. A value written as an alias whose name
 contains `:` (`key: *http://x`) is an alias in YAML 1.2.2, so the line is not allowed;
 PyYAML fails to scan it.
+
+## Token and comment rules
+
+| Case | yamllint | byamllint | Why |
+|---|---|---|---|
+| `quoted-strings` on `a: &x foo` | not checked | `string value is not quoted` | An anchored scalar is still a string value; yamllint skips scalars after an anchor. |
+| `quoted-strings` on plain `08`, `1e5`, `+.5` | `string value is not quoted` | not reported | They are numbers under the YAML 1.2 core schema. A plain value counts as a string only if YAML 1.2 and, without `%YAML 1.2`, YAML 1.1 readers both read it as one. |
+| `quoted-strings: {required: only-when-needed}` on `"08"`, `"1e5"` | `redundantly quoted` | not reported | Without the quotes a YAML 1.2 reader gets a number. Quotes are needed if either reader would read the plain value as a non-string (only YAML 1.2 under `%YAML 1.2`). |
+| `truthy` on `yes` in a document after one with `%YAML 1.2`, with no `...` between them | not reported | reported | YAML 1.2.2 §6.8: a directive applies to the next document only. yamllint keeps 1.2 until a `...`. |
+| `document-end` in a file without a final line break | reported on the line before the last | reported on the last line | yamllint is off by one there; with a final line break it reports the last line too. |
+| Comments after a block scalar header (`key: \| # c`) or right after its content | not checked | checked by `comments` and `comments-indentation` | yamllint does not see comments inside a block scalar token's span. |

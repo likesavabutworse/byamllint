@@ -25,7 +25,8 @@ problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does no
 ## Behavior to keep
 
 - Columns and lengths count Unicode characters, not bytes. A UTF-8 BOM is not text.
-- Problems come out line by line, and within a line in the config's rule order.
+- Problems come out in the order their tokens, comments and lines are processed; within a
+  line, token and comment problems come before line-rule problems, each group in config order.
 - Config merging follows yamllint: re-enabling a base rule keeps its level and options, and
   `yaml-files` is not inherited through `extends`.
 
@@ -69,10 +70,11 @@ problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does no
 | `scalar.blood` | scalar values from token spans (folding, escapes, chomping) |
 | `parser.blood` | events from tokens, syntax errors |
 | `directives.blood` | `# yamllint disable` / `enable` / `disable-line` |
+| `token_rules.blood` | token and comment rules |
 | `line_rules.blood` | the five line rules |
 | `linter.blood` | runs the rules over a buffer |
 | `format.blood` | output formats |
 | `main.blood` | CLI, file walk, config discovery |
 | `events_main.blood` | `byamllint.events.main`: prints events in yaml-test-suite format |
-| `tools/parity/` | random-input comparison with yamllint |
+| `tools/parity/` | random-input comparison with yamllint (`gen_line_cases.py`, `gen_token_cases.py`) |
 | `tools/yts/` | runs the parser against the yaml-test-suite |
