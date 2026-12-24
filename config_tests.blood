@@ -75,14 +75,44 @@ test "a rule enabled over a disabled base starts from defaults at error level" {
     }
 }
 
-test "yaml booleans in configs are YAML 1.1" {
+test "configs are YAML 1.2 but boolean options accept yes, no, on and off" {
     provide { std.sys.MemFs } {
-        let c = load_config_text("rules:\n  line-length:\n    allow-non-breakable-words: no\n  truthy: disable")?
+        let c = load_config_text("rules:\n  line-length:\n    allow-non-breakable-words: no\n  indentation: {indent-sequences: Yes}\n  truthy: {allowed-values: [yes, 'no', 'true']}")?
         let .Some(ll) = rule_named(c, "line-length") else { fail NotFound {} }
         assert !ll.flag("allow-non-breakable-words")
-        let off = load_config_text("rules: {trailing-spaces: off}")?
+        let .Some(ind) = rule_named(c, "indentation") else { fail NotFound {} }
+        assert ind.flag("indent-sequences")
+        // In a list of strings, `yes` is the string it is under YAML 1.2.
+        let .Some(tr) = rule_named(c, "truthy") else { fail NotFound {} }
+        let .Some(.List(allowed)) = find_entry(tr.opts, "allowed-values") else { fail NotFound {} }
+        assert allowed.len() == 3
+        assert allowed[0] == .Str("yes")
+        assert allowed[1] == .Str("no")
+        assert allowed[2] == .Str("true")
+        // A whole rule set to `off` is disabled, like `false`.
+        let off = load_config_text("rules: {trailing-spaces: off, new-lines: false}")?
         assert off.rules.len() == 0
     }
+}
+
+test "YAML 1.1 words stay text where no boolean is expected" {
+    assert config_error("rules: {line-length: {max: yes}}") == "invalid config: option \"max\" of \"line-length\" should be int"
+    assert config_error("rules: {line-length: {allow-non-breakable-words: 'no'}}") == "invalid config: option \"allow-non-breakable-words\" of \"line-length\" should be bool"
+    assert config_error("rules: {new-lines: {type: on}}") == "invalid config: option \"type\" of \"new-lines\" should be in ('unix', 'dos', 'platform')"
+    assert config_error("rules: {line-length: {level: off}}") == "invalid config: level should be \"error\" or \"warning\""
+    assert config_error("rules: {line-length: yes}") == "invalid config: rule \"line-length\": should be either \"enable\", \"disable\" or a mapping"
+}
+
+test "numbers follow the YAML 1.2 core schema" {
+    provide { std.sys.MemFs } {
+        let c = load_config_text("rules: {line-length: {max: 010}, empty-lines: {max: 0x3, max-start: 0o7}}")?
+        let .Some(ll) = rule_named(c, "line-length") else { fail NotFound {} }
+        assert ll.int("max") == 10
+        let .Some(el) = rule_named(c, "empty-lines") else { fail NotFound {} }
+        assert el.int("max") == 3
+        assert el.int("max-start") == 7
+    }
+    assert config_error("rules: {line-length: {max: 1_000}}") == "invalid config: option \"max\" of \"line-length\" should be int"
 }
 
 test "invalid configurations say what is wrong" {
@@ -144,15 +174,26 @@ test "yaml-files matches file names and is not inherited" {
     }
 }
 
-test "plain scalars resolve like PyYAML" {
-    assert resolve_plain("yes") == .Bool(true)
-    assert resolve_plain("Off") == .Bool(false)
+test "plain scalars resolve with the YAML 1.2 core schema" {
+    assert resolve_plain("true") == .Bool(true)
+    assert resolve_plain("FALSE") == .Bool(false)
+    assert resolve_plain("yes") == .Word11 { value: true, text: "yes" }
+    assert resolve_plain("Off") == .Word11 { value: false, text: "Off" }
+    assert resolve_plain("y") == .Str("y")
     assert resolve_plain("~") == .Null
-    assert resolve_plain("010") == .Int(8)
+    assert resolve_plain("") == .Null
+    assert resolve_plain("010") == .Int(10)
+    assert resolve_plain("-42") == .Int(-42)
+    assert resolve_plain("0o17") == .Int(15)
     assert resolve_plain("0x1F") == .Int(31)
-    assert resolve_plain("1_000") == .Int(1000)
-    assert resolve_plain("-3") == .Int(-3)
+    assert resolve_plain("1_000") == .Str("1_000")
+    assert resolve_plain("0b101") == .Str("0b101")
+    assert resolve_plain("22:22") == .Str("22:22")
     assert resolve_plain("1.5") == .Float("1.5")
+    assert resolve_plain("-.5e3") == .Float("-.5e3")
+    assert resolve_plain("1e3") == .Float("1e3")
+    assert resolve_plain(".inf") == .Float(".inf")
+    assert resolve_plain(".") == .Str(".")
     assert resolve_plain("1.2.3") == .Str("1.2.3")
     assert resolve_plain("enable") == .Str("enable")
 }

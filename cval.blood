@@ -1,5 +1,6 @@
-/// Configuration values: a YAML document read the way PyYAML's `safe_load` reads it (YAML 1.1
-/// scalars, so `yes`/`on` are booleans and `010` is octal), kept as a small tree.
+/// Configuration values: a YAML document read with YAML 1.2's core schema, kept as a small tree.
+/// The YAML 1.1 boolean words are marked so that options expecting a boolean still accept them
+/// (yamllint, through PyYAML, reads configs as YAML 1.1).
 namespace byamllint
 
 /// A loaded YAML value. Mappings keep their keys in document order, as Python dicts do.
@@ -11,6 +12,9 @@ pub enum CVal {
     /// A float, kept as its source text: configs never need its value.
     Float(str)
     Str(str)
+    /// A plain `yes`, `no`, `on` or `off` in a case YAML 1.1 accepts: text under YAML 1.2, but
+    /// `value` where an option expects a boolean.
+    Word11 { value: bool, text: str }
     List(Vec<CVal>)
     Map(Vec<CEntry>)
 }
@@ -105,7 +109,8 @@ priv fn key_text(doc: yaml.Doc, id: yaml.NodeId) -> str {
     doc.as_str(target) ?? ""
 }
 
-/// A scalar resolved with YAML 1.1's implicit types: only plain scalars can be anything but text.
+/// A scalar resolved with YAML 1.2's core schema: only plain, untagged scalars can be anything
+/// but text.
 priv fn scalar_value(doc: yaml.Doc, id: yaml.NodeId) -> CVal {
     let text = doc.as_str(id) ?? ""
     if !(doc.scalar_style(id) is .Plain) { return .Str(text) }
@@ -113,49 +118,44 @@ priv fn scalar_value(doc: yaml.Doc, id: yaml.NodeId) -> CVal {
     resolve_plain(text)
 }
 
-/// The type PyYAML's resolver gives the plain scalar `text`.
+/// The type YAML 1.2's core schema gives the plain scalar `text`. The YAML 1.1 boolean words
+/// (`yes`, `no`, `on`, `off`) are text in 1.2; they come back as `Word11` so an option that
+/// expects a boolean can still accept them.
 pub fn resolve_plain(text: str) -> CVal {
     match text {
         "" | "~" | "null" | "Null" | "NULL" => return .Null,
-        "yes" | "Yes" | "YES" | "true" | "True" | "TRUE" | "on" | "On" | "ON" => return .Bool(true),
-        "no" | "No" | "NO" | "false" | "False" | "FALSE" | "off" | "Off" | "OFF" => return .Bool(false),
+        "true" | "True" | "TRUE" => return .Bool(true),
+        "false" | "False" | "FALSE" => return .Bool(false),
+        "yes" | "Yes" | "YES" | "on" | "On" | "ON" => return .Word11 { value: true, text: text.clone() },
+        "no" | "No" | "NO" | "off" | "Off" | "OFF" => return .Word11 { value: false, text: text.clone() },
         _ => {}
     }
-    if parse_yaml11_int(text) is .Some(n) { return .Int(n) }
-    if looks_like_float(text) { return .Float(text.clone()) }
+    if parse_core_int(text) is .Some(n) { return .Int(n) }
+    if is_core_float(text) { return .Float(text.clone()) }
     .Str(text.clone())
 }
 
-/// A YAML 1.1 integer (`[-+]` then binary `0b`, hex `0x`, octal `0…`, or decimal; `_` separators
-/// allowed), or `.None`. Sexagesimal integers are left as text.
-pub fn parse_yaml11_int(text: str) -> Option<i64> {
+/// A YAML 1.2 core-schema integer: `[-+]?[0-9]+` (decimal, even with leading zeros), `0o[0-7]+`
+/// or `0x[0-9a-fA-F]+`; `.None` for anything else or a value outside `i64`.
+pub fn parse_core_int(text: str) -> Option<i64> {
     let b: [u8] = text
     let n = b.len()
     if n == 0 { return .None }
     let i: u64 = 0
     let neg = false
-    if b[0] == '-' || b[0] == '+' {
+    let base: u64 = 10
+    if n > 2 && b[0] == '0' && (b[1] == 'o' || b[1] == 'x') {
+        base = if b[1] == 'o' { 8 } else { 16 }
+        i = 2
+    } else if b[0] == '-' || b[0] == '+' {
         neg = b[0] == '-'
         i = 1
-    }
-    if i >= n { return .None }
-    let base: u64 = 10
-    if b[i] == '0' && i + 1 < n {
-        if b[i + 1] == 'b' { base = 2; i += 2 }
-        else if b[i + 1] == 'x' { base = 16; i += 2 }
-        else { base = 8; i += 1 }
         if i >= n { return .None }
-    } else if b[i] == '0' {
-        return .Some(0)
-    } else if b[i] == '_' {
-        return .None
     }
     let value: u64 = 0
-    let digits: u64 = 0
     while i < n {
         let c = b[i]
         i += 1
-        if c == '_' { continue }
         let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
             else if base == 16 && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
             else if base == 16 && c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
@@ -164,37 +164,63 @@ pub fn parse_yaml11_int(text: str) -> Option<i64> {
         let .Some(mul) = (try value.checked_mul(base)).ok() else { return .None }
         let .Some(sum) = (try mul.checked_add(d)).ok() else { return .None }
         value = sum
-        digits += 1
     }
-    if digits == 0 && base != 8 { return .None }
     if value > std.i64.MAX.to_u64() { return .None }
     let v = value.to_i64()
     .Some(if neg { -v } else { v })
 }
 
-/// Whether `text` matches YAML 1.1's float pattern closely enough to not be a string
-/// (`1.5`, `-.5`, `1e3` with a dot, `.inf`, `.nan`).
-priv fn looks_like_float(text: str) -> bool {
+/// Whether `text` is a YAML 1.2 core-schema float:
+/// `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`, `[-+]?\.(inf|Inf|INF)` or
+/// `\.(nan|NaN|NAN)`. Plain integers match the first form too but resolve as integers first.
+pub fn is_core_float(text: str) -> bool {
     match text {
         ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" | "-.inf" | "-.Inf" | "-.INF" => return true,
         ".nan" | ".NaN" | ".NAN" => return true,
         _ => {}
     }
     let b: [u8] = text
+    let n = b.len()
     let i: u64 = 0
-    if b.len() > 0 && (b[0] == '-' || b[0] == '+') { i = 1 }
-    let dot = false
-    let digit = false
-    while i < b.len() {
-        let c = b[i]
-        if c >= '0' && c <= '9' { digit = true }
-        else if c == '_' {}
-        else if c == '.' && !dot { dot = true }
-        else if (c == 'e' || c == 'E') && digit && dot { return true }
-        else { return false }
+    if n > 0 && (b[0] == '-' || b[0] == '+') { i = 1 }
+    let int_digits: u64 = 0
+    while i < n && b[i] >= '0' && b[i] <= '9' { i += 1; int_digits += 1 }
+    let frac_digits: u64 = 0
+    if i < n && b[i] == '.' {
         i += 1
+        while i < n && b[i] >= '0' && b[i] <= '9' { i += 1; frac_digits += 1 }
+        // `.` needs digits on its right when none are on its left.
+        if int_digits == 0 && frac_digits == 0 { return false }
+    } else if int_digits == 0 {
+        return false
     }
-    dot && (digit || b.len() > 1)
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        if i < n && (b[i] == '-' || b[i] == '+') { i += 1 }
+        let exp_digits: u64 = 0
+        while i < n && b[i] >= '0' && b[i] <= '9' { i += 1; exp_digits += 1 }
+        if exp_digits == 0 { return false }
+    }
+    i == n
+}
+
+/// `v` with every `Word11` turned into the text it is under YAML 1.2, at any depth.
+pub fn CVal.as_yaml12(v: CVal) -> CVal {
+    match v {
+        .Word11 { text, .. } => .Str(text.clone()),
+        .List(items) => .List([item.as_yaml12() for item in items]),
+        .Map(entries) => .Map([CEntry { key: e.key.clone(), value: e.value.as_yaml12() } for e in entries]),
+        other => other.clone(),
+    }
+}
+
+/// `v` read where a boolean is accepted: a YAML 1.1 boolean word becomes that boolean; anything
+/// else is read as YAML 1.2.
+pub fn CVal.as_bool_slot(v: CVal) -> CVal {
+    match v {
+        .Word11 { value, .. } => .Bool(value),
+        other => other.as_yaml12(),
+    }
 }
 
 /// The Python type name of a value, as yamllint's messages print it.
@@ -204,7 +230,7 @@ pub fn CVal.type_name(v: CVal) -> str {
         .Bool(_) => "bool",
         .Int(_) => "int",
         .Float(_) => "float",
-        .Str(_) => "str",
+        .Str(_) | .Word11 { .. } => "str",
         .List(_) => "list",
         .Map(_) => "dict",
     }

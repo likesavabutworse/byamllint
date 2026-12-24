@@ -166,16 +166,26 @@ priv fn load_loaded(content: str, depth: u64) -> Loaded needs { std.sys.Fs } fai
     let root = load_yaml(content) catch {
         LoadError { msg } => fail invalid(msg),
     }
-    let .Map(conf) = root else { fail invalid("not a mapping") }
+    let .Map(raw) = root else { fail invalid("not a mapping") }
 
+    // Rule settings keep YAML 1.1 boolean words until validation knows which options take a
+    // boolean; every other top-level value is plain YAML 1.2.
     let rules: Vec<RuleEntry> = []
-    if find_entry(conf, "rules") is .Some(r) {
-        let .Map(entries) = r else { fail invalid("rules should be a mapping") }
+    let conf: Vec<CEntry> = []
+    for top in raw {
+        if top.key != "rules" {
+            conf.push(CEntry { key: top.key.clone(), value: top.value.as_yaml12() })
+            continue
+        }
+        let .Map(entries) = top.value else { fail invalid("rules should be a mapping") }
         for e in entries {
             let value: CVal = match e.value {
                 .Str(t) if t == "enable" => .Map([]),
                 .Str(t) if t == "disable" => .Bool(false),
-                v => v.clone(),
+                // A whole rule may be `false`, so `off` and `no` disable it too.
+                .Word11 { value: false, .. } => .Bool(false),
+                .Map(m) => .Map(m.clone()),
+                v => v.as_yaml12(),
             }
             rules.push(RuleEntry { id: e.key.clone(), conf: value })
         }
@@ -325,7 +335,11 @@ priv fn validate_rule(spec: RuleSpec, conf: CVal) -> CVal needs { std.sys.Fs } f
     let .Map(given) = conf else {
         fail invalid("rule \"${spec.id}\": should be either \"enable\", \"disable\" or a mapping")
     }
-    let opts: Vec<CEntry> = given.clone()
+    let opts: Vec<CEntry> = []
+    for e in given {
+        let value: CVal = if option_takes_bool(spec, e.key) { e.value.as_bool_slot() } else { e.value.as_yaml12() }
+        opts.push(CEntry { key: e.key.clone(), value })
+    }
 
     if find_entry(opts, "ignore-from-file") is .Some(v) {
         let files = string_list(v) ?? fail invalid("ignore-from-file should contain valid filename(s), either as a list or string")
@@ -377,6 +391,26 @@ priv fn validate_rule(spec: RuleSpec, conf: CVal) -> CVal needs { std.sys.Fs } f
     let extra = validate_extra(spec.id, opts)
     if !extra.is_empty() { fail invalid("${spec.id}: $extra") }
     .Map(opts)
+}
+
+/// Whether option `name` of `spec` accepts a boolean, so a YAML 1.1 boolean word given for it
+/// reads as one.
+priv fn option_takes_bool(spec: RuleSpec, name: str) -> bool {
+    for o in spec.opts {
+        if o.name != name { continue }
+        return match o.kind {
+            .Bool => true,
+            .OneOf(accepted) => {
+                let any = false
+                for a in accepted {
+                    if a is .AnyBool | .Is(.Bool(_)) { any = true }
+                }
+                any
+            }
+            _ => false,
+        }
+    }
+    false
 }
 
 /// gitignore-style patterns from lines, as pathspec's `GitIgnoreSpec.from_lines` reads them:
