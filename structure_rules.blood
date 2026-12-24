@@ -1,0 +1,500 @@
+/// The rules that follow the block and flow structure of a document: `indentation`,
+/// `key-duplicates` and `key-ordering`. One walk over the tokens keeps a stack of frames; the
+/// token rules call it before and after their checks of each token.
+namespace byamllint
+
+@derive(Copy, Eq, Show)
+priv enum FrameKind {
+    Root
+    BlockMap
+    BlockSeq
+    /// A block sequence at the same column as its mapping key (`key:\n- item`).
+    IndentlessSeq
+    FlowMap
+    FlowSeq
+    /// After a block mapping key (`?` or an implicit key), until its `:`.
+    KeySlot
+    /// After a block mapping `:`, until the next key or the end of the mapping.
+    ValueSlot
+    /// After a block sequence `-`, until the next `-` or the end of the sequence.
+    EntrySlot
+}
+
+/// An open collection, or the slot of a key, value or entry inside a block collection.
+priv struct Frame {
+    kind: FrameKind
+    /// Block collections: the column of their items. Key and entry slots: the column of the
+    /// key or `-`. Value slots: the column of their mapping. Flow collections: the column of
+    /// their items, or -1 until a line shows it.
+    indent: i64
+    /// Flow collections: the indentation of the line they open on.
+    line_indent: i64 = 0
+    /// Value slots: the line of their `:`.
+    line: u64 = 0
+    /// Mappings: the greatest key so far, for `key-ordering`.
+    max_key: str = ""
+    has_max: bool = false
+    /// Key and value slots: the pair started with `?`.
+    explicit: bool = false
+}
+
+/// How `indent-sequences` of `indentation` is set.
+@derive(Copy, Eq, Show)
+pub enum IndentSequences {
+    Yes
+    No
+    Whatever
+    Consistent
+}
+
+/// What the structure walk remembers across the tokens of one buffer.
+pub struct StructState {
+    frames: Vec<Frame> = []
+    /// The indentation width: configured, or found at the first indented line with
+    /// `spaces: consistent`. It holds for the whole file, and as in yamllint it can come out
+    /// 0 or negative when that line is a flow line left of its collection's opening line.
+    spaces: i64 = 0
+    spaces_known: bool = false
+    /// `indent-sequences: consistent`: 0 undecided, 1 not indented, 2 indented.
+    seq_mode: u8 = 0
+    /// The last line a token (other than a block end) ended on, -1 before the first.
+    last_line: i64 = -1
+    /// The key slot the last `:` closed was explicit.
+    closed_explicit: bool = false
+    /// Per token: a key scalar that repeats an earlier key of its mapping.
+    duplicates: Vec<bool> = []
+}
+
+/// Sets up the walk at the stream start, for the structure rules among `rules`.
+pub fn start_structure(src: [u8], tokens: [Token], rules: [TokenRule], mut ss: StructState) -> bool {
+    let walk = false
+    ss.frames = [Frame { kind: .Root, indent: 0 }]
+    for r in rules {
+        match r.kind {
+            .Indentation => {
+                walk = true
+                ss.spaces = r.spaces
+                ss.spaces_known = r.spaces >= 0
+            }
+            .KeyDuplicates => {
+                walk = true
+                ss.duplicates = duplicate_keys(src, tokens, r.forbid_merge_dups)
+            }
+            .KeyOrdering => walk = true,
+            _ => {}
+        }
+    }
+    walk
+}
+
+priv fn top(ss: StructState) -> FrameKind {
+    ss.frames[ss.frames.len() - 1].kind
+}
+
+priv fn pop_frame(mut ss: StructState) {
+    if ss.frames.len() > 1 { ss.frames.truncate(ss.frames.len() - 1) }
+}
+
+priv fn push_frame(mut ss: StructState, kind: FrameKind, indent: i64) {
+    ss.frames.push(Frame { kind, indent })
+}
+
+priv fn in_flow(ss: StructState) -> bool {
+    let k = top(ss)
+    k is .FlowMap || k is .FlowSeq
+}
+
+priv fn is_slot(k: FrameKind) -> bool {
+    k is .KeySlot || k is .ValueSlot || k is .EntrySlot || k is .IndentlessSeq
+}
+
+/// The line a token ends on; a block scalar that runs to the start of the next line ends on
+/// the line before.
+priv fn end_line(t: Token) -> u64 {
+    if t.end.col == 0 && t.end.line > t.start.line { t.end.line - 1 } else { t.end.line }
+}
+
+/// Closes the frames token `t` ends, before the rules look at it.
+pub fn structure_before(t: Token, mut ss: StructState) {
+    match t.kind {
+        .StreamStart | .StreamEnd | .DocumentStart | .DocumentEnd | .VersionDirective | .TagDirective
+        | .ReservedDirective => ss.frames.truncate(1),
+        .BlockEnd => {
+            while ss.frames.len() > 1 {
+                let k = top(ss)
+                pop_frame(mut ss)
+                if k is .BlockMap || k is .BlockSeq { break }
+            }
+        }
+        .Key | .Value => {
+            if !in_flow(ss) {
+                ss.closed_explicit = false
+                while ss.frames.len() > 1 && is_slot(top(ss)) {
+                    let n = ss.frames.len()
+                    if ss.frames[n - 1].kind is .KeySlot { ss.closed_explicit = ss.frames[n - 1].explicit }
+                    pop_frame(mut ss)
+                }
+            }
+        }
+        .BlockEntry => if top(ss) is .EntrySlot { pop_frame(mut ss) },
+        _ => {}
+    }
+}
+
+/// Opens the frames token `t` starts, after the rules looked at it.
+pub fn structure_after(src: [u8], tokens: [Token], i: u64, mut ss: StructState) {
+    let t = tokens[i]
+    let col = t.start.col.to_i64()
+    match t.kind {
+        .BlockMappingStart => push_frame(mut ss, .BlockMap, col),
+        .BlockSequenceStart => push_frame(mut ss, .BlockSeq, col),
+        .BlockEntry => {
+            let k = top(ss)
+            if !(k is .BlockSeq || k is .IndentlessSeq) { push_frame(mut ss, .IndentlessSeq, col) }
+            push_frame(mut ss, .EntrySlot, col)
+        }
+        .Key => if !in_flow(ss) { ss.frames.push(Frame { kind: .KeySlot, indent: col, explicit: t.end.offset > t.start.offset }) },
+        .Value => {
+            if !in_flow(ss) {
+                let n = ss.frames.len()
+                let indent = if ss.frames[n - 1].kind is .BlockMap { ss.frames[n - 1].indent } else { col }
+                ss.frames.push(Frame { kind: .ValueSlot, indent, line: t.start.line, explicit: ss.closed_explicit })
+            }
+        }
+        .FlowMappingStart | .FlowSequenceStart => {
+            let kind: FrameKind = if t.kind is .FlowMappingStart { .FlowMap } else { .FlowSeq }
+            let indent: i64 = -1
+            if i + 1 < tokens.len() {
+                let next = tokens[i + 1]
+                let closes = next.kind is .FlowMappingEnd || next.kind is .FlowSequenceEnd
+                if next.start.line == t.start.line && !closes { indent = next.start.col.to_i64() }
+            }
+            ss.frames.push(Frame { kind, indent, line_indent: indent_of_line(src, t.start.offset).to_i64() })
+        }
+        .FlowMappingEnd | .FlowSequenceEnd => if in_flow(ss) { pop_frame(mut ss) },
+        _ => {}
+    }
+    if !(t.kind is .BlockEnd || t.kind is .StreamStart) { ss.last_line = end_line(t).to_i64() }
+}
+
+/// The number of spaces that start the line holding `offset`.
+priv fn indent_of_line(src: [u8], offset: u64) -> u64 {
+    let start = offset
+    while start > 0 && src[start - 1] != '\n' && src[start - 1] != '\r' { start -= 1 }
+    let i = start
+    while i < src.len() && src[i] == ' ' { i += 1 }
+    i - start
+}
+
+/// The column a node one level below `base` is expected at: `base` plus the width, which
+/// `spaces: consistent` takes from the first indented line it meets.
+priv fn detect(mut ss: StructState, base: i64, found: i64) -> i64 {
+    if !ss.spaces_known {
+        ss.spaces = found - base
+        ss.spaces_known = true
+    }
+    base + ss.spaces
+}
+
+/// Reports a node at column `found` of `line` that belongs at `expected`. A negative
+/// `expected` (a width found as 0 or less, or a sequence with no width known yet) only says
+/// the node belongs deeper.
+priv fn expect(mut out: Vec<Problem>, r: TokenRule, line: u64, expected: i64, found: i64) {
+    if expected == found { return }
+    if expected < 0 {
+        let least = found + 1
+        report(mut out, r, line + 1, found.to_u64() + 1, move "wrong indentation: expected at least $least")
+    } else {
+        report(mut out, r, line + 1, found.to_u64() + 1, move "wrong indentation: expected $expected but found $found")
+    }
+}
+
+/// `indentation` for token `i`: the first token of a line sits where its frame expects it;
+/// with `check-multi-line-strings`, so do the further lines of a scalar.
+pub fn check_indentation(src: [u8], tokens: [Token], i: u64, r: TokenRule, mut ss: StructState, mut out: Vec<Problem>) {
+    let t = tokens[i]
+    let structural = t.kind is .StreamStart || t.kind is .StreamEnd || t.kind is .BlockEnd
+        || t.kind is .DocumentStart || t.kind is .DocumentEnd || t.kind is .VersionDirective
+        || t.kind is .TagDirective || t.kind is .ReservedDirective
+    if !structural && t.start.line.to_i64() > ss.last_line {
+        let found = t.start.col.to_i64()
+        let n = ss.frames.len()
+        let kind = ss.frames[n - 1].kind
+        let base = ss.frames[n - 1].indent
+        match kind {
+            .Root => expect(mut out, r, t.start.line, 0, found),
+            .BlockMap | .BlockSeq | .IndentlessSeq => expect(mut out, r, t.start.line, base, found),
+            .FlowMap | .FlowSeq => {
+                if t.kind is .FlowMappingEnd || t.kind is .FlowSequenceEnd {
+                    expect(mut out, r, t.start.line, ss.frames[n - 1].line_indent, found)
+                } else if base >= 0 {
+                    expect(mut out, r, t.start.line, base, found)
+                } else {
+                    let e = detect(mut ss, ss.frames[n - 1].line_indent, found)
+                    ss.frames[n - 1].indent = e
+                    expect(mut out, r, t.start.line, e, found)
+                }
+            }
+            .ValueSlot => {
+                // `indent-sequences` is about `key:` values; after an explicit `:`, a sequence
+                // is one level deeper like any other node.
+                let seq = t.kind is .BlockEntry || t.kind is .BlockSequenceStart
+                if seq && !ss.frames[n - 1].explicit {
+                    check_sequence(mut out, r, t.start.line, mut ss, base, found)
+                } else {
+                    let e = detect(mut ss, base, found)
+                    expect(mut out, r, t.start.line, e, found)
+                }
+            }
+            .EntrySlot => {
+                // After `- !tag` or `- &anchor` alone on the dash line, the node belongs under
+                // the first property.
+                let j = i
+                while j > 0 && (tokens[j - 1].kind is .Tag || tokens[j - 1].kind is .Anchor) { j -= 1 }
+                let props = j > 0 && j < i && tokens[j - 1].kind is .BlockEntry
+                    && tokens[j].start.line == tokens[j - 1].start.line
+                let e = if props { tokens[j].start.col.to_i64() } else { detect(mut ss, base, found) }
+                expect(mut out, r, t.start.line, e, found)
+            }
+            .KeySlot => {
+                let e = detect(mut ss, base, found)
+                expect(mut out, r, t.start.line, e, found)
+            }
+        }
+    }
+    // The value after an explicit `:` on the same line shows the indentation width.
+    if t.kind is .Value && ss.closed_explicit && !ss.spaces_known && i + 1 < tokens.len() {
+        let n = ss.frames.len()
+        let next = tokens[i + 1]
+        if ss.frames[n - 1].kind is .BlockMap && next.start.line == t.start.line && !(next.kind is .BlockEnd) {
+            detect(mut ss, ss.frames[n - 1].indent, next.start.col.to_i64())
+        }
+    }
+    if r.check_multi_line && t.kind is .Scalar && end_line(t) > t.start.line {
+        check_scalar_lines(src, r, t, mut ss, mut out)
+    }
+}
+
+/// A block sequence that is the value of a mapping key, under `indent-sequences`.
+priv fn check_sequence(mut out: Vec<Problem>, r: TokenRule, line: u64, mut ss: StructState, base: i64, found: i64) {
+    let indented = match r.indent_sequences {
+        .No => false,
+        .Whatever => found != base,
+        .Yes => true,
+        .Consistent => {
+            if ss.seq_mode == 0 { ss.seq_mode = if found == base { 1 } else { 2 } }
+            ss.seq_mode == 2
+        }
+    }
+    if !indented {
+        if !(r.indent_sequences is .Whatever) { expect(mut out, r, line, base, found) }
+        return
+    }
+    if !ss.spaces_known && found <= base {
+        expect(mut out, r, line, -1, found)
+        return
+    }
+    let e = detect(mut ss, base, found)
+    expect(mut out, r, line, e, found)
+}
+
+/// The lines after the first of a multi-line scalar: a plain or quoted one continues at its
+/// first character, a block scalar's content sits one level below its parent.
+priv fn check_scalar_lines(src: [u8], r: TokenRule, t: Token, mut ss: StructState, mut out: Vec<Problem>) {
+    let block = t.style is .Literal || t.style is .Folded
+    let expected: i64 = 0
+    let known = !block
+    let base: i64 = 0
+    if block {
+        let n = ss.frames.len()
+        let f = ss.frames[n - 1]
+        base = if f.kind is .ValueSlot && !f.explicit && t.start.line.to_i64() <= ss.last_line { f.indent }
+            else if f.kind is .Root { 0 } else { t.start.col.to_i64() }
+    } else {
+        expected = t.start.col.to_i64() + (if t.style is .Plain { 0 } else { 1 })
+    }
+    let last = end_line(t)
+    let line = t.start.line
+    let i = t.start.offset
+    while i < src.len() && line < last {
+        // Move to the start of the next line.
+        while i < src.len() && src[i] != '\n' { i += 1 }
+        if i >= src.len() { break }
+        i += 1
+        line += 1
+        let a = i
+        while i < src.len() && src[i] == ' ' { i += 1 }
+        if i >= src.len() || src[i] == '\n' || src[i] == '\r' || src[i] == '\t' { continue }
+        let found = (i - a).to_i64()
+        if !known { 
+            expected = detect(mut ss, base, found)
+            known = true
+        }
+        // Lines of a scalar always name the column they expect, even a negative one.
+        if expected != found {
+            report(mut out, r, line + 1, found.to_u64() + 1, move "wrong indentation: expected $expected but found $found")
+        }
+    }
+}
+
+/// Whether token `i` is the scalar of a mapping key (directly after the key, or after an
+/// anchor: an anchor does not change a key).
+priv fn is_key_scalar(tokens: [Token], i: u64) -> bool {
+    if i == 0 || !(tokens[i].kind is .Scalar) { return false }
+    let prev = tokens[i - 1].kind
+    prev is .Key || (prev is .Anchor && i >= 2 && tokens[i - 2].kind is .Key)
+}
+
+/// For a key token `i`, the index of its scalar (after an anchor, if any), or 0 when the key
+/// is no plain or quoted scalar.
+priv fn key_scalar_of(tokens: [Token], i: u64) -> u64 {
+    if !(tokens[i].kind is .Key) { return 0 }
+    let j = i + 1
+    if j < tokens.len() && tokens[j].kind is .Anchor { j += 1 }
+    if j < tokens.len() && tokens[j].kind is .Scalar { j } else { 0 }
+}
+
+/// The frame of the mapping a key token belongs to, or -1 (a single-pair mapping in a flow
+/// sequence has none).
+priv fn key_map_frame(ss: StructState) -> i64 {
+    let n = ss.frames.len()
+    let k = ss.frames[n - 1].kind
+    if k is .FlowMap || k is .BlockMap { (n - 1).to_i64() } else { -1 }
+}
+
+/// `key-duplicates` for token `i`. Like `key-ordering`, it reports on the key token, before
+/// the rules that look at the key's scalar.
+pub fn check_key_duplicates(src: [u8], tokens: [Token], i: u64, r: TokenRule, ss: StructState, mut out: Vec<Problem>) {
+    let k = key_scalar_of(tokens, i)
+    if k > 0 && k < ss.duplicates.len() && ss.duplicates[k] {
+        let t = tokens[k]
+        let key = scalar_text(src, t)
+        report(mut out, r, t.start.line + 1, t.start.col + 1, move "duplication of key \"$key\" in mapping")
+    }
+}
+
+/// `key-ordering` for token `i`: each key comes after the greatest earlier key of its mapping.
+pub fn check_key_ordering(src: [u8], tokens: [Token], i: u64, r: TokenRule, mut ss: StructState, mut out: Vec<Problem>) {
+    let k = key_scalar_of(tokens, i)
+    if k == 0 { return }
+    let m = key_map_frame(ss)
+    if m < 0 { return }
+    let t = tokens[k]
+    let key = scalar_text(src, t)
+    if any_match(r.ignored_keys, key) { return }
+    let f = m.to_u64()
+    if ss.frames[f].has_max && key_before(key, ss.frames[f].max_key, r.locale_fold) {
+        report(mut out, r, t.start.line + 1, t.start.col + 1, move "wrong ordering of key \"$key\" in mapping")
+    } else {
+        ss.frames[f].max_key = key
+        ss.frames[f].has_max = true
+    }
+}
+
+/// Whether key `a` sorts before `b`: by code point, or with `locale_fold` ignoring case and
+/// the accents of Latin letters.
+priv fn key_before(a: str, b: str, locale_fold: bool) -> bool {
+    if locale_fold { std.text.cmp(fold_key(a), fold_key(b)) is .Less } else { std.text.cmp(a, b) is .Less }
+}
+
+/// `s` in lower case with the accents of Latin letters removed.
+pub fn fold_key(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 128 {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            i += 1
+            continue
+        }
+        let d = std.text.decode_char(s, i)
+        let c: u32 = d.c
+        let base = latin_base(c)
+        if base.is_empty() { out.push_scalar(c) } else { out.push(base) }
+        i += if d.len == 0 { 1 } else { d.len }
+    }
+    out
+}
+
+/// The unaccented lower-case letters for a Latin-1 or Latin Extended-A letter, or "".
+priv fn latin_base(c: u32) -> str {
+    if c >= 0xC0 && c <= 0xFF {
+        let lower = if c >= 0xC0 && c <= 0xDE && c != 0xD7 { c + 32 } else { c }
+        return match lower {
+            0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 => "a",
+            0xE6 => "ae",
+            0xE7 => "c",
+            0xE8 | 0xE9 | 0xEA | 0xEB => "e",
+            0xEC | 0xED | 0xEE | 0xEF => "i",
+            0xF0 => "d",
+            0xF1 => "n",
+            0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 | 0xF8 => "o",
+            0xF9 | 0xFA | 0xFB | 0xFC => "u",
+            0xFD | 0xFF => "y",
+            0xFE => "th",
+            0xDF => "ss",
+            _ => "",
+        }
+    }
+    if c < 0x100 || c > 0x17F { return "" }
+    if c <= 0x105 { "a" } else if c <= 0x10D { "c" } else if c <= 0x111 { "d" } else if c <= 0x11B { "e" }
+    else if c <= 0x123 { "g" } else if c <= 0x127 { "h" } else if c <= 0x131 { "i" } else if c <= 0x133 { "ij" }
+    else if c <= 0x135 { "j" } else if c <= 0x138 { "k" } else if c <= 0x142 { "l" } else if c <= 0x14B { "n" }
+    else if c <= 0x151 { "o" } else if c <= 0x153 { "oe" } else if c <= 0x159 { "r" } else if c <= 0x161 { "s" }
+    else if c <= 0x167 { "t" } else if c <= 0x173 { "u" } else if c <= 0x175 { "w" } else if c <= 0x178 { "y" }
+    else if c <= 0x17E { "z" } else { "s" }
+}
+
+/// A key scalar and its token, for finding duplicates.
+priv struct KeyAt {
+    text: str
+    token: u64
+}
+
+/// For each token, whether it is a key scalar that repeats an earlier key of the same
+/// mapping. Keys are compared by their text; a plain `<<` (a merge key) counts only with
+/// `forbid_merge`. Sorting each mapping's keys keeps this O(n log n) without hashing.
+pub fn duplicate_keys(src: [u8], tokens: [Token], forbid_merge: bool) -> Vec<bool> {
+    let dup = std.Vec.filled(tokens.len(), false)
+    let keys: Vec<KeyAt> = []
+    // Per open collection, where its keys start in `keys`; -1 for a sequence.
+    let starts: Vec<i64> = []
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        match t.kind {
+            .BlockMappingStart | .FlowMappingStart => starts.push(keys.len().to_i64()),
+            .BlockSequenceStart | .FlowSequenceStart => starts.push(-1),
+            .BlockEnd | .FlowMappingEnd | .FlowSequenceEnd => close_keys(mut starts, mut keys, mut dup),
+            .DocumentStart | .DocumentEnd | .StreamEnd => {
+                while !starts.is_empty() { close_keys(mut starts, mut keys, mut dup) }
+            }
+            .Scalar => {
+                if is_key_scalar(tokens, i) && !starts.is_empty() && starts[starts.len() - 1] >= 0 {
+                    let text = scalar_text(src, t)
+                    if forbid_merge || !(t.style is .Plain && text == "<<") {
+                        keys.push(KeyAt { text, token: i })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    dup
+}
+
+priv fn close_keys(mut starts: Vec<i64>, mut keys: Vec<KeyAt>, mut dup: Vec<bool>) {
+    let s = starts.try_pop() ?? -1
+    if s < 0 { return }
+    let from = s.to_u64()
+    if keys.len() - from > 1 {
+        let group: Vec<KeyAt> = []
+        for k in from..keys.len() { group.push(keys[k].clone()) }
+        group.sort_by({ a, b => std.text.cmp(a.text, b.text).then(
+            if a.token < b.token { .Less } else if a.token > b.token { .Greater } else { .Equal }) })
+        for j in 1..group.len() {
+            if group[j].text == group[j - 1].text { dup[group[j].token] = true }
+        }
+    }
+    keys.truncate(from)
+}

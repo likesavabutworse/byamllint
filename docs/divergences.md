@@ -60,3 +60,12 @@ PyYAML fails to scan it.
 | `truthy` on `yes` in a document after one with `%YAML 1.2`, with no `...` between them | not reported | reported | YAML 1.2.2 §6.8: a directive applies to the next document only. yamllint keeps 1.2 until a `...`. |
 | `document-end` in a file without a final line break | reported on the line before the last | reported on the last line | yamllint is off by one there; with a final line break it reports the last line too. |
 | Comments after a block scalar header (`key: \| # c`) or right after its content | not checked | checked by `comments` and `comments-indentation` | yamllint does not see comments inside a block scalar token's span. |
+
+## Structure rules
+
+| Case | yamllint | byamllint | Why |
+|---|---|---|---|
+| `key-duplicates` / `key-ordering` on an anchored key (`&k b: 2` after `b: 1`) | not checked | checked | An anchor does not change a key: both are the same key. Tagged keys stay unchecked, as a tag can change what a key is. |
+| `key-duplicates` on two quoted `"<<"` keys | not reported (treated as merge keys) | reported | Only a plain `<<` is a merge key; a quoted one is an ordinary string key. |
+| `key-ordering` with a `locale` other than C/POSIX | the operating system's collation (`strcoll`) | keys compared in lower case with the accents of Latin letters removed | Blood has no locale collation. The approximation is ryl's; it matches yamllint where collation folds case and accents, and differs where it does more (for example ignoring punctuation). |
+| `indentation` of flow lines not indented past their block parent | checked | a syntax error | See "Syntax": YAML 1.2.2 requires flow continuation lines to be indented. |

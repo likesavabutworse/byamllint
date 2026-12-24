@@ -181,7 +181,35 @@ priv fn print_events() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
+/// The scanner's tokens and comments for `src`, one per line as `KIND l:c-l:c` (with
+/// `--tokens`, for looking at what the rules see).
+pub fn token_lines(src: [u8]) -> str {
+    let s = byamllint.scan(src)
+    let out = ""
+    for t in s.tokens {
+        out.push("${t.kind} ${t.start.line + 1}:${t.start.col + 1}-${t.end.line + 1}:${t.end.col + 1}\n")
+    }
+    for c in s.comments {
+        out.push("Comment ${c.start.line + 1}:${c.start.col + 1}\n")
+    }
+    if s.error is .Some(e) { out.push("ERROR ${e.mark.line + 1}:${e.mark.col + 1} ${e.msg}\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let argv = std.os.args()
+    if argv.len() > 0 && argv[0] == "--tokens" {
+        return try {
+            let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            std.sys.Stdio.write_out(token_lines(raw.view_of()))?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("events: $e")
+                2
+            }
+        }
+    }
     try {
         print_events()?
     } catch {

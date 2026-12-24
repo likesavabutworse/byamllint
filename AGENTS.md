@@ -56,6 +56,12 @@ problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does no
 - Look up APIs with `blood map --sig 'std.sys.Fs.*'`. Dependency sources are in `.blood/pkgs/`.
 - Tests go in `*_tests.blood`. Tests that touch files use `provide { std.sys.MemFs }`.
 - `sed` is GNU sed: `sed -i 's/…/…/'`, not `sed -i ''`.
+- Structs clone automatically by their fields; `@derive(Clone)` is refused.
+- `std.text.Char` is a refined `u32`: use it as one (`let c: u32 = d.c`); there is no `.to_u32()`.
+- `std.SecureMap` needs `std.sys.Random` and can fail, so pure code sorts instead of hashing
+  untrusted keys.
+- `byamllint.events.main --tokens < file` prints the scanner's tokens and comments, to see
+  what the rules see.
 
 ## Layout
 
@@ -71,10 +77,11 @@ problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does no
 | `parser.blood` | events from tokens, syntax errors |
 | `directives.blood` | `# yamllint disable` / `enable` / `disable-line` |
 | `token_rules.blood` | token and comment rules |
+| `structure_rules.blood` | `indentation`, `key-duplicates`, `key-ordering`: one walk over the block and flow structure |
 | `line_rules.blood` | the five line rules |
 | `linter.blood` | runs the rules over a buffer |
 | `format.blood` | output formats |
 | `main.blood` | CLI, file walk, config discovery |
-| `events_main.blood` | `byamllint.events.main`: prints events in yaml-test-suite format |
-| `tools/parity/` | random-input comparison with yamllint (`gen_line_cases.py`, `gen_token_cases.py`) |
+| `events_main.blood` | `byamllint.events.main`: prints events in yaml-test-suite format, or tokens with `--tokens` |
+| `tools/parity/` | random-input comparison with yamllint (`gen_line_cases.py`, `gen_token_cases.py`, `gen_indent_cases.py`) |
 | `tools/yts/` | runs the parser against the yaml-test-suite |

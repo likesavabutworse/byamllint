@@ -19,6 +19,9 @@ pub enum TokenRuleKind {
     OctalValues
     QuotedStrings
     Truthy
+    Indentation
+    KeyDuplicates
+    KeyOrdering
 }
 
 /// How `required` of `quoted-strings` is set.
@@ -79,6 +82,17 @@ pub struct TokenRule {
     pub forbid_undeclared: bool = true
     pub forbid_duplicated: bool = false
     pub forbid_unused: bool = false
+    // indentation
+    /// The indentation width, or -1 for `consistent`.
+    pub spaces: i64 = -1
+    pub indent_sequences: IndentSequences = .Yes
+    pub check_multi_line: bool = false
+    // key-duplicates
+    pub forbid_merge_dups: bool = false
+    // key-ordering
+    pub ignored_keys: Vec<regex.PcreMatcher> = []
+    /// The global `locale` asks for more than code point order.
+    pub locale_fold: bool = false
 }
 
 /// The PCRE matchers for `patterns`; one that does not compile matches nothing.
@@ -141,6 +155,9 @@ pub fn active_token_rules(conf: Config, path: str) -> Vec<TokenRule> {
             "octal-values" => .OctalValues,
             "quoted-strings" => .QuotedStrings,
             "truthy" => .Truthy,
+            "indentation" => .Indentation,
+            "key-duplicates" => .KeyDuplicates,
+            "key-ordering" => .KeyOrdering,
             _ => continue,
         }
         let t = TokenRule { kind, id: r.id.clone(), level: r.level }
@@ -203,11 +220,34 @@ pub fn active_token_rules(conf: Config, path: str) -> Vec<TokenRule> {
                 t.forbid_duplicated = r.flag("forbid-duplicated-anchors")
                 t.forbid_unused = r.flag("forbid-unused-anchors")
             }
+            .Indentation => {
+                t.spaces = if r.is_word("spaces", "consistent") { -1 } else { r.int("spaces") }
+                t.indent_sequences = if r.is_word("indent-sequences", "whatever") { .Whatever }
+                    else if r.is_word("indent-sequences", "consistent") { .Consistent }
+                    else if r.flag("indent-sequences") { .Yes } else { .No }
+                t.check_multi_line = r.flag("check-multi-line-strings")
+            }
+            .KeyDuplicates => t.forbid_merge_dups = r.flag("forbid-duplicated-merge-keys"),
+            .KeyOrdering => {
+                t.ignored_keys = matchers(r.strings("ignored-keys"))
+                t.locale_fold = match conf.locale {
+                    .Some(l) => !is_code_point_locale(l),
+                    .None => false,
+                }
+            }
             _ => {}
         }
         out.push(t)
     }
     out
+}
+
+/// Whether a `locale` setting sorts by code point (C and POSIX).
+priv fn is_code_point_locale(l: str) -> bool {
+    let i: u64 = 0
+    while i < l.len() && l.byte(i) != '.' && l.byte(i) != '@' { i += 1 }
+    i == 1 && (l.byte(0) == 'C' || l.byte(0) == 'c')
+        || i == 5 && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(l).view_of(), 0, 5, "posix")
 }
 
 /// An anchor declared in the current document.
@@ -236,6 +276,9 @@ pub struct TokenState {
     /// The comment before the current element, if no token came after it.
     last_comment_col: i64 = -1
     schema11: Option<Schema11> = .None
+    /// The structure walk for indentation, key-duplicates and key-ordering.
+    structure: StructState = StructState {}
+    walk_structure: bool = false
 }
 
 /// YAML 1.1 implicit types (as PyYAML resolves them, with yamllint's `0o` octals).
@@ -399,6 +442,8 @@ pub fn check_token(src: [u8], tokens: [Token], i: u64, rules: [TokenRule], mut s
         || t.kind is .DocumentEnd)
     track_documents(src, tokens, i, rules, mut st, mut out)
     st.last_comment_col = -1
+    if i == 0 { st.walk_structure = start_structure(src, tokens, rules, mut st.structure) }
+    if st.walk_structure { structure_before(t, mut st.structure) }
     let has_prev = i > 0
     let prev = if has_prev { tokens[i - 1] } else { t }
     let has_next = i + 1 < tokens.len()
@@ -469,9 +514,13 @@ pub fn check_token(src: [u8], tokens: [Token], i: u64, rules: [TokenRule], mut s
             .FloatValues | .OctalValues | .Truthy | .QuotedStrings => {
                 if t.kind is .Scalar { check_scalar(src, mut out, r, t, prev, has_prev, mut st) }
             }
+            .Indentation => check_indentation(src, tokens, i, r, mut st.structure, mut out),
+            .KeyDuplicates => check_key_duplicates(src, tokens, i, r, st.structure, mut out),
+            .KeyOrdering => check_key_ordering(src, tokens, i, r, mut st.structure, mut out),
             _ => {}
         }
     }
+    if st.walk_structure { structure_after(src, tokens, i, mut st.structure) }
     // Anchors are recorded after every rule has looked at this token.
     if t.kind is .Anchor {
         let name = text_at(src, t.start.offset + 1, t.end.offset)
