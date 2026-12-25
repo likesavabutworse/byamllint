@@ -19,6 +19,16 @@ Configuration files are read as YAML 1.2 (core schema). yamllint reads them as Y
 | `max: 0b101` | `5` | refused: `should be int` | YAML 1.2 has no binary integers. |
 | `level: off` | refused | refused | `level` takes a string, and `off` is text in YAML 1.2. The message is the same. |
 
+## Input encodings
+
+Both tools read UTF-8, UTF-16 and UTF-32, found by a byte order mark or by where the zero bytes
+of the first character fall (YAML 1.2.2 §5.2).
+
+| Case | yamllint | byamllint | Why |
+|---|---|---|---|
+| `YAMLLINT_FILE_ENCODING` set | decodes every file with that encoding, with a warning that the variable is a temporary workaround | ignored | The spec's detection covers every encoding YAML allows. yamllint calls the variable temporary. |
+| A file that cannot be decoded (invalid UTF-8, a UTF-16 file cut inside a character, an unpaired surrogate) | crashes with a Python traceback | `FILE: input is not valid UTF-8` (or UTF-16/32, with the reason), exit status 255 | Both stop the run; byamllint says why. |
+
 ## Syntax
 
 byamllint parses YAML 1.2.2 with its own scanner and parser, checked against all 402 cases of

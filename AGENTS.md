@@ -24,7 +24,8 @@ problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does no
 
 ## Behavior to keep
 
-- Columns and lengths count Unicode characters, not bytes. A UTF-8 BOM is not text.
+- Columns and lengths count Unicode characters, not bytes. A byte order mark is not text.
+  UTF-16 and UTF-32 input is converted to UTF-8 first (`source.blood`).
 - Problems come out in the order their tokens, comments and lines are processed; within a
   line, token and comment problems come before line-rule problems, each group in config order.
 - Config merging follows yamllint: re-enabling a base rule keeps its level and options, and
@@ -68,7 +69,7 @@ problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does no
 | File | Contents |
 |---|---|
 | `problem.blood` | `Problem`, `Level` |
-| `source.blood` | decoding, line splitting, character columns |
+| `source.blood` | encoding detection (UTF-8/16/32, YAML 1.2.2 §5.2) and decoding to UTF-8, line splitting, character columns |
 | `cval.blood` | config values loaded from YAML |
 | `rules.blood` | option schema of all 23 yamllint rules |
 | `config.blood` | load, `extends`, merge, validate, ignore patterns |
@@ -81,7 +82,7 @@ problems, but sides with the YAML 1.2.2 spec where yamllint (via PyYAML) does no
 | `line_rules.blood` | the five line rules |
 | `linter.blood` | runs the rules over a buffer |
 | `format.blood` | output formats |
-| `main.blood` | CLI, file walk, config discovery |
+| `main.blood` | CLI, file walk, config discovery; files are linted in parallel (`std.tasks.par_map` in `run`, which needs `std.tasks.Tasks`; `main` provides `PoolTasks`), output in file order |
 | `events_main.blood` | `byamllint.events.main`: prints events in yaml-test-suite format, or tokens with `--tokens` |
 | `tools/parity/` | random-input comparison with yamllint (`gen_line_cases.py`, `gen_token_cases.py`, `gen_indent_cases.py`) |
 | `tools/yts/` | runs the parser against the yaml-test-suite |
